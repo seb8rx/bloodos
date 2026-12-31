@@ -51,7 +51,7 @@ $(BUILD)/blood_kernel.a: $(IR_DIR)/.emitted
 	ar rcs $@ $(BUILD)/objs/*.o
 	ar rcs $(BUILD)/blood_glue.a $(BUILD)/glue_objs/*.o
 
-$(BUILD)/hal.o: hal/hal.c limine/limine.h | $(BUILD)
+$(BUILD)/hal.o: hal/hal.c hal/net.h hal/font8x16.h limine/limine.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 kernel: $(KERNEL_ELF)
