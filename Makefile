@@ -17,11 +17,34 @@ BLOOD_IR_FLAGS := -march=x86-64 -ffreestanding -mno-80387 -mno-mmx -mno-sse -mno
 
 LDFLAGS := -m elf_x86_64 -nostdlib -static -z max-page-size=0x1000 -T linker.ld
 
-.PHONY: all kernel iso run run-uefi deploy clean
+.PHONY: all kernel iso wifi run run-uefi deploy clean
 
 DEPLOY_HOST ?= root@192.168.2.41
 
-all: kernel
+all: kernel wifi
+
+wifi: $(BUILD)/bloodos-wifi
+
+$(BUILD)/bloodos-wifi: $(IR_DIR)/.emitted hal/hal_linux.c hal/font8x16.h | $(BUILD)
+	rm -rf $(BUILD)/wifi_objs $(BUILD)/wifi_glue $(BUILD)/blood_wifi.a $(BUILD)/blood_wifi_glue.a
+	mkdir -p $(BUILD)/wifi_objs $(BUILD)/wifi_glue
+	for f in $(IR_DIR)/*-shard_[0-9]*.ll; do \
+		base=$$(basename "$$f" .ll); \
+		sed 's/"target-cpu"="[^"]*"/"target-cpu"="x86-64"/g' "$$f" > "$(BUILD)/wifi_objs/$$base.ll"; \
+		$(CC) -march=x86-64 -O2 -Wno-override-module -x ir -c "$(BUILD)/wifi_objs/$$base.ll" -o "$(BUILD)/wifi_objs/$$base.o"; \
+	done
+	for f in $(IR_DIR)/*-glue_shard_*.ll; do \
+		base=$$(basename "$$f" .ll); \
+		sed 's/"target-cpu"="[^"]*"/"target-cpu"="x86-64"/g' "$$f" > "$(BUILD)/wifi_glue/$$base.ll"; \
+		$(CC) -march=x86-64 -O2 -Wno-override-module -x ir -c "$(BUILD)/wifi_glue/$$base.ll" -o "$(BUILD)/wifi_glue/$$base.o"; \
+	done
+	$(CC) -march=x86-64 -O2 -Wno-override-module -x ir -c $(IR_DIR)/blame_names.ll -o $(BUILD)/wifi_objs/blood_blame.o
+	ar rcs $(BUILD)/blood_wifi.a $(BUILD)/wifi_objs/*.o
+	ar rcs $(BUILD)/blood_wifi_glue.a $(BUILD)/wifi_glue/*.o
+	$(CC) -std=gnu11 -march=x86-64 -O2 -Wall -Wextra -static hal/hal_linux.c \
+		-Wl,--whole-archive $(BUILD)/blood_wifi.a -Wl,--no-whole-archive $(BUILD)/blood_wifi_glue.a -o $@
+	@echo "==> Built BloodOS Wi-Fi Edition (static Linux ELF): $@"
+	@ls -lh $@
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -29,6 +52,9 @@ $(BUILD):
 $(IR_DIR)/.emitted: kernel/lib.blood kernel/package.blood | $(BUILD)
 	rm -rf $(IR_DIR)
 	cd kernel && $(BLOOD) build bloodos.main --emit ir -o ../$(IR_DIR)
+	grep '^@\.fn_' $(IR_DIR)/0004-entry.ll > $(IR_DIR)/blame_names.ll
+	grep -h -o 'blood\$$std\.rt\.str_free_val\$$[0-9a-f]*' $(IR_DIR)/*-glue_shard_*.ll | sort -u | \
+		awk '{ printf "define hidden fastcc i8 @%s(i64 %%a, i64 %%b) { ret i8 0 }\n", $$0 }' >> $(IR_DIR)/blame_names.ll
 	touch $@
 
 $(BUILD)/blood_kernel.a: $(IR_DIR)/.emitted

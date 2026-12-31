@@ -327,6 +327,18 @@ static void pci_scan_init(void) {
 }
 
 uint32_t hal_pci_count(void) { return g_pci_count; }
+
+/* AMD Family 10h/12h/14h/15h (K10/Llano) Northbridge PCI 00:18.3 reg 0xA4 Tctl thermal sensor */
+uint32_t hal_cpu_temp_c(void) {
+    uint32_t id = pci_read32(0, 24, 3, 0x00);
+    uint16_t ven = (uint16_t)(id & 0xFFFFu);
+    uint16_t dev = (uint16_t)(id >> 16);
+    if (ven != 0x1022u) return 0;
+    if (dev != 0x1203u && dev != 0x1303u && dev != 0x1703u && dev != 0x1603u && dev != 0x1403u) return 0;
+    uint32_t reg = pci_read32(0, 24, 3, 0xA4);
+    uint32_t deg = reg >> 24; /* bits [31:21] in 0.125 C units -> >> 24 = integer C */
+    return (deg >= 10u && deg <= 120u) ? deg : 0;
+}
 uint32_t hal_pci_vendor(uint32_t i)   { return (i < g_pci_count) ? g_pci_devs[i].vendor_id : 0; }
 uint32_t hal_pci_device(uint32_t i)   { return (i < g_pci_count) ? g_pci_devs[i].device_id : 0; }
 uint32_t hal_pci_class(uint32_t i)    { return (i < g_pci_count) ? g_pci_devs[i].class_code : 0; }
@@ -854,6 +866,7 @@ uint32_t hal_poll_key(void) {
             if (sc == 0x1F) return 142; /* Ctrl+S */
             if (sc == 0x26) return 143; /* Ctrl+L */
             if (sc == 0x2E) return 144; /* Ctrl+C */
+            if (sc == 0x2F) return 147; /* Ctrl+V */
             continue;
         }
         char c = 0;
@@ -1485,6 +1498,11 @@ static inline uint32_t get_le32(const uint8_t *p) {
 }
 
 uint32_t hal_disk_present(void) { return g_disk_mode; } /* 0=RAM, 1=ATA, 2=AHCI */
+uint32_t hal_disk_peek_sector(uint32_t lba, uint32_t dst_off) {
+    if (g_disk_mode == 0 || dst_off > sizeof(g_scratch_mem) - 512u) return 0;
+    return disk_read_sector(lba, &g_scratch_mem[dst_off]) ? 1u : 0u;
+}
+uint32_t hal_net_is_wifi(void) { return 0; }
 uint32_t hal_disk_model_len(void) { return g_disk_model_len; }
 uint32_t hal_disk_model_byte(uint32_t idx) { return (idx < g_disk_model_len) ? (uint32_t)(uint8_t)g_disk_model[idx] : 0; }
 uint32_t hal_disk_gb(void) { return g_disk_gb; }
@@ -1859,7 +1877,7 @@ void _start(void) {
     delay_ms_pit2(5);
     g_irq0_alive = (g_ticks_ms != t0);
 
-    serial_puts("[BloodOS] v1.0.0 Bare-Metal Blood OS HAL ready -> blood_kmain\n");
+    serial_puts("[BloodOS] v1.1.0 Bare-Metal Blood OS HAL ready -> blood_kmain\n");
     (void)blood_kmain();
     hal_halt();
 }

@@ -31,6 +31,7 @@ pub extern service Hal {
     fn mouse_clicked() -> u32 = "hal_mouse_clicked"
     fn cpu_brand_len() -> u32 = "hal_cpu_brand_len"
     fn cpu_brand_byte(idx: u32) -> u32 = "hal_cpu_brand_byte"
+    fn cpu_temp_c() -> u32 = "hal_cpu_temp_c"
     fn ram_usable_mb() -> u32 = "hal_ram_usable_mb"
     fn ram_total_mb() -> u32 = "hal_ram_total_mb"
     fn memmap_count() -> u32 = "hal_memmap_count"
@@ -56,6 +57,8 @@ pub extern service Hal {
     fn get_keymap() -> u32 = "hal_get_keymap"
     fn set_keymap(km: u32) -> () = "hal_set_keymap"
     fn disk_present() -> u32 = "hal_disk_present"
+    fn disk_peek_sector(lba: u32, dst_off: u32) -> u32 = "hal_disk_peek_sector"
+    fn net_is_wifi() -> u32 = "hal_net_is_wifi"
     fn disk_model_len() -> u32 = "hal_disk_model_len"
     fn disk_model_byte(idx: u32) -> u32 = "hal_disk_model_byte"
     fn disk_gb() -> u32 = "hal_disk_gb"
@@ -101,6 +104,7 @@ const KEY_CTRL_L: u32 = 143
 const KEY_CTRL_C: u32 = 144
 const KEY_PGUP: u32   = 145
 const KEY_PGDN: u32   = 146
+const KEY_CTRL_V: u32 = 147
 
 // 256 KB Static Kernel Memory Layout (zero heap, disk-compatible):
 // [0..63]          Current shell command buffer (max 48 chars)
@@ -135,6 +139,9 @@ const TERM_CHAR_BASE: u32 = 143360
 const TERM_COL_BASE: u32  = 149504
 const TERM_RING_ROWS: u32 = 64
 const TERM_LINE_CAP: u32  = 96
+const CLIP_BUF: u32       = 155648
+const CLIP_CAP: u32       = 256
+const SECTOR_BUF: u32     = 156160
 
 const CALC_LIMIT: i64   = 999999999999
 
@@ -217,8 +224,9 @@ struct OsState {
     web_page_len: u32
     web_scroll: u32
     hover_bar: u32     // 0=none, 1..5=WS, 6=B, 7=KM, 8=Tile, 9=Theme, 10=Lock, 11=Reboot, 12=Power
-    toast_id: u32      // 0=none, 1..8=message id
+    toast_id: u32      // 0=none, 1..10=message id
     toast_ttl: u32     // seconds remaining
+    clip_len: u32      // clipboard bytes (0..256)
 }
 
 fn get_theme(id: u32) -> Theme {
@@ -509,8 +517,9 @@ fn fs_init_seed() needs { Hal } {
     let _ = fs_create_str("README.md", "# BloodOS v1.0.0\n\nFlagship bare-metal x86_64 OS written in Blood.\nZero heap | Native AHCI SATA | BloodFS v2 | BloodWeb!\n\nWorkspaces (F1-F5):\n- F1 DEV:   Scrolling Terminal (Tab complete, PgUp/PgDn) + Monitor\n- F2 FILE:  BloodFS v2 (32x4KB) + Syntax-Highlighted Cursor Editor\n- F3 HW:    PCI Vendor/Device Inspector + Limine Memory Map\n- F4 TOOL:  Calculator + Clock, Calendar & Brightness Slider\n- F5 WEB:   BloodWeb HTML Browser (blood:// + file:// + http://)\n\nPress Tab in Terminal to autocomplete commands & filenames!")
     let _ = fs_create_str("index.html", "<h1>BloodOS v1.0.0</h1>\n<p>Flagship bare-metal x86_64 OS written <b>100% in Blood</b>, stored on your <b>500 GB SATA HDD</b> inside BloodFS v2.</p>\n<hr>\n<h2>v1.0.0 Highlights</h2>\n<ul><li>Syntax-highlighted Cursor Editor (<code>.blood</code>, <code>.html</code>, <code>.md</code>) + click-to-place cursor</li><li>Real-time hover highlights &amp; floating toast notifications</li><li><code>Tab</code> autocomplete &amp; 64-line scrolling Terminal</li><li>Monthly Calendar &amp; interactive Brightness Slider in <code>F4</code></li></ul>\n<hr>\n<p>Links: <a href=\"blood://home\">Home</a> | <a href=\"blood://sys\">Hardware</a> | <a href=\"blood://files\">Files</a> | <a href=\"blood://docs\">Manual</a></p>")
     let _ = fs_create_str("notes.txt", "BloodOS v1.0.0 Release Notes\n----------------------------\n- Syntax highlighting for .blood, .html, .md\n- Click-to-place cursor in Text Editor\n- Real mouse hover feedback + toast notifications\n- Tab autocomplete in Terminal\n- Monthly RTC Calendar + Brightness Slider")
-    let _ = fs_create_str("hello.blood", "namespace hello\n\n// Bare-metal Blood v1.0.0!\npub fn main() -> u32 {\n    let msg: str = \"Hello BloodOS!\"\n    let answer: u32 = 42\n    if answer == 42 {\n        return 0\n    }\n    1\n}")
-    let _ = fs_create_str("sys.conf", "hostname=bloodlaptop\nversion=1.0.0\ntheme=obsidian\nlayout=tiled\narch=x86_64\ndisk=ahci\ntz=UTC+1\nbrightness=100\nheap=0")
+    let _ = fs_create_str("hello.blood", "namespace hello\n\n// Bare-metal Blood v1.1.0!\npub fn main() -> u32 {\n    let msg: str = \"Hello BloodOS!\"\n    let answer: u32 = 42\n    if answer == 42 {\n        return 0\n    }\n    1\n}")
+    let _ = fs_create_str("demo.bs", "# BloodScript Demo\necho Running BloodScript v1.1.0!\nbeep 660\nsleep 120\nbeep 880\necho Done! Try 'diskdump 0' or 'open https://example.com'")
+    let _ = fs_create_str("sys.conf", "hostname=bloodlaptop\nversion=1.1.0\ntheme=obsidian\nlayout=tiled\narch=x86_64\ndisk=ahci\ntz=UTC+1\nbrightness=100\nheap=0")
 }
 
 // ---- Boot Splash v2 (Live Hardware Boot Checklist) ----
@@ -529,7 +538,7 @@ fn draw_boot_splash(w: u32, h: u32, th: Theme) needs { Hal } {
     let tx: u32 = if cx > 84 { cx - 84 } else { 16 }
     draw_text_trans(tx, by + 98, "BloodOS", th.text_main, 3)
     let sx: u32 = if cx > 120 { cx - 120 } else { 16 }
-    draw_text_trans(sx, by + 150, "v1.0.0  |  Bare-Metal Blood OS", th.text_dim, 1)
+    draw_text_trans(sx, by + 150, "v1.1.0  |  Bare-Metal Blood OS", th.text_dim, 1)
 
     let bar_w: u32 = 280
     let bar_x: u32 = if cx > 140 { cx - 140 } else { 16 }
@@ -695,6 +704,8 @@ fn toast_text(id: u32) -> str {
     else if id == 6 { "Timezone offset updated" }
     else if id == 7 { "New file created in BloodFS" }
     else if id == 8 { "File deleted from BloodFS" }
+    else if id == 9 { "Copied line to clipboard" }
+    else if id == 10 { "Pasted from clipboard" }
     else { "" }
 }
 
@@ -994,7 +1005,7 @@ fn term_neofetch(mut t: TermState, p: Pane, w: u32, h: u32, os: OsState, th: The
         term_print(mut t, p, " GB", th.text_dim, th)
     }
     term_print(mut t, p, " | Net: ", th.text_dim, th)
-    term_println(mut t, p, if Hal.net_present() != 0 { if Hal.net_link_up() != 0 { "AR8152 UP" } else { "AR8152 (no cable)" } } else { "None" }, th.ok_col, th)
+    term_println(mut t, p, if Hal.net_is_wifi() != 0 { if Hal.net_link_up() != 0 { "Wi-Fi UP (HTTPS)" } else { "Wi-Fi (offline)" } } else if Hal.net_present() != 0 { if Hal.net_link_up() != 0 { "AR8152 UP" } else { "AR8152 (no cable)" } } else { "None" }, th.ok_col, th)
     term_print(mut t, p, " +-----+ ", th.accent_dim, th)
     term_print(mut t, p, "Disp:   ", th.accent_hi, th)
     term_print_u64(mut t, p, w.to_u64(), th.text_main, th)
@@ -1044,8 +1055,15 @@ fn draw_sys_sparkline(p: Pane, os: OsState, th: Theme) needs { Hal } {
     draw_text_trans(p.cx + 14, cy + 12, "LIVE CPU TELEMETRY", th.accent_hi, 1)
     draw_text_trans(p.cx + 14, cy + 34, "Uptime:", th.text_dim, 1)
     let ux: u32 = draw_u64_trans(p.cx + 78, cy + 34, os.uptime_sec.to_u64(), th.ok_col, 1)
-    draw_text_trans(ux + 4, cy + 34, "s   RDTSC:", th.text_dim, 1)
-    if p.cw > 360 { let _ = draw_u64_trans(ux + 88, cy + 34, Hal.rdtsc(), th.text_main, 1) }
+    let temp: u32 = Hal.cpu_temp_c()
+    if temp > 0 {
+        draw_text_trans(ux + 4, cy + 34, "s   Temp:", th.text_dim, 1)
+        let tx_t: u32 = draw_u64_trans(ux + 80, cy + 34, temp.to_u64(), if temp >= 75 { th.accent_hi } else { th.ok_col }, 1)
+        draw_text_trans(tx_t + 2, cy + 34, "C", th.text_dim, 1)
+    } else {
+        draw_text_trans(ux + 4, cy + 34, "s   RDTSC:", th.text_dim, 1)
+        if p.cw > 360 { let _ = draw_u64_trans(ux + 88, cy + 34, Hal.rdtsc(), th.text_main, 1) }
+    }
 
     let avail: u32 = if p.cw > 40 { (p.cw - 28) / 12 } else { 8 }
     let bars: u32 = if avail > 28 { 28 } else { avail }
@@ -1115,7 +1133,7 @@ fn draw_sys_pane(p: Pane, focused: bool, w: u32, h: u32, os: OsState, th: Theme)
     Hal.fill_rounded_rect(p.cx, p.cy, p.cw, 136, 10, th.card_bg)
     Hal.draw_rect(p.cx, p.cy, p.cw, 136, th.border_dim)
     draw_text_trans(p.cx + 14, p.cy + 12, "SYSTEM OVERVIEW", th.accent_hi, 1)
-    draw_text_trans(p.cx + 14, p.cy + 36, "OS:    BloodOS v1.0.0 (Blood)", th.text_main, 1)
+    draw_text_trans(p.cx + 14, p.cy + 36, "OS:    BloodOS v1.1.0 (Blood)", th.text_main, 1)
     draw_text_trans(p.cx + 14, p.cy + 58, "CPU:   ", th.text_dim, 1)
     let n: u32 = Hal.cpu_brand_len()
     for i in 0..n {
@@ -1907,7 +1925,7 @@ fn web_load_current(mut os: OsState) needs { Hal } {
         } else {
             web_page_puts(mut plen, "<h1>404 - File Not Found</h1><p>The requested file does not exist in BloodFS.</p><p><a href=\"blood://files\">Browse BloodFS</a> | <a href=\"blood://home\">Home</a></p>")
         }
-    } else if web_url_starts(os, "http://") {
+    } else if web_url_starts(os, "http://") || (Hal.net_is_wifi() != 0 && web_url_starts(os, "https://")) {
         let got: u32 = Hal.net_http_get(WEB_URL_BUF, os.web_url_len, WEB_PAGE_BUF, WEB_PAGE_CAP)
         if got != 0xFFFFFFFF {
             os.web_page_len = got
@@ -1915,17 +1933,17 @@ fn web_load_current(mut os: OsState) needs { Hal } {
             return
         }
         let err: u32 = Hal.net_last_err()
-        web_page_puts(mut plen, "<h1>BloodWeb HTTP Error</h1><p>Could not fetch live page over Ethernet (AR8152).</p><hr><li>Reason: <b>")
-        if err == 1 { web_page_puts(mut plen, "No supported Ethernet NIC detected") }
-        else if err == 2 { web_page_puts(mut plen, "Ethernet link is DOWN (plug in an Ethernet cable)") }
-        else if err == 3 { web_page_puts(mut plen, "DHCP failed (no IPv4 lease from router)") }
+        web_page_puts(mut plen, "<h1>BloodWeb Fetch Error</h1><p>Could not fetch live page.</p><hr><li>Reason: <b>")
+        if err == 1 { web_page_puts(mut plen, "No supported network device detected") }
+        else if err == 2 { web_page_puts(mut plen, "Network link is DOWN") }
+        else if err == 3 { web_page_puts(mut plen, "DHCP failed (no IPv4 lease)") }
         else if err == 4 { web_page_puts(mut plen, "DNS resolution failed") }
         else if err == 5 { web_page_puts(mut plen, "ARP failed (gateway unreachable)") }
-        else if err == 6 { web_page_puts(mut plen, "TCP connection timed out") }
-        else { web_page_puts(mut plen, "Invalid HTTP URL") }
-        web_page_puts(mut plen, "</b></li><p>Tip: run <code>net</code> in Terminal (F1) to check Ethernet &amp; DHCP status.</p><p><a href=\"blood://home\">Back to Home</a></p>")
+        else if err == 6 { web_page_puts(mut plen, "Connection timed out") }
+        else { web_page_puts(mut plen, "Invalid URL") }
+        web_page_puts(mut plen, "</b></li><p>Tip: run <code>net</code> in Terminal (F1) to check network status.</p><p><a href=\"blood://home\">Back to Home</a></p>")
     } else if web_url_starts(os, "https://") {
-        web_page_puts(mut plen, "<h1>HTTPS Not Yet Supported</h1><p>BloodWeb currently supports plain <code>http://</code> over bare-metal TCP (e.g. <a href=\"http://info.cern.ch\">http://info.cern.ch</a> or <a href=\"http://example.com\">http://example.com</a>).</p><p><a href=\"blood://home\">Back to Home</a></p>")
+        web_page_puts(mut plen, "<h1>HTTPS Requires Wi-Fi Edition</h1><p>Boot <b>BloodOS v1.1.0 (Wi-Fi Edition)</b> from Limine to browse live <code>https://</code> sites over Wi-Fi, or try <code>http://info.cern.ch</code> on wired Ethernet.</p><p><a href=\"blood://home\">Back to Home</a></p>")
     } else {
         web_page_puts(mut plen, "<h1>Unknown URL Scheme</h1><p>Try <code>blood://home</code>, <code>blood://sys</code>, <code>blood://files</code>, <code>file://index.html</code>, or <code>http://info.cern.ch</code>.</p><p><a href=\"blood://home\">Go Home</a></p>")
     }
@@ -2015,7 +2033,7 @@ fn draw_web_body(p: Pane, mut os: OsState, th: Theme) needs { Hal } {
         let bx: u32 = p.cx + bi * 96
         if bx + 90 <= p.cx + p.cw {
             Hal.fill_rounded_rect(bx, by, 90, 22, 5, th.card_bg)
-            let blbl: str = if bi == 0 { "Home" } else if bi == 1 { "Docs" } else if bi == 2 { "System" } else if bi == 3 { "Files" } else if bi == 4 { "index.html" } else { "cern.ch" }
+            let blbl: str = if bi == 0 { "Home" } else if bi == 1 { "Docs" } else if bi == 2 { "System" } else if bi == 3 { "Files" } else if bi == 4 { "index.html" } else if Hal.net_is_wifi() != 0 { "HN Live" } else { "cern.ch" }
             draw_text_trans(bx + 8, by + 3, blbl, if bi == 5 { th.ok_col } else { th.text_dim }, 1)
         }
     }
@@ -2404,6 +2422,8 @@ fn term_tab_complete(mut t: TermState, p0: Pane, th: Theme) needs { Hal } {
         if Hal.mem_read(CMD_BUF + i) == 32 { last_sp = i }
     }
     if last_sp == 999 {
+        if term_try_cmd_complete(mut t, p0, "diskdump", th) { return }
+        if term_try_cmd_complete(mut t, p0, "run", th) { return }
         if term_try_cmd_complete(mut t, p0, "help", th) { return }
         if term_try_cmd_complete(mut t, p0, "neofetch", th) { return }
         if term_try_cmd_complete(mut t, p0, "hexdump", th) { return }
@@ -2472,7 +2492,7 @@ pub fn blood_kmain() -> u32 {
     provide { Hal } {
         let w: u32 = Hal.fb_width()
         let h: u32 = Hal.fb_height()
-        serial_print("[BloodOS] Starting BloodOS v1.0.0...\n")
+        serial_print("[BloodOS] Starting BloodOS v1.1.0...\n")
 
         let loaded: u32 = Hal.disk_load()
         if loaded == 0 {
@@ -2497,7 +2517,7 @@ pub fn blood_kmain() -> u32 {
             last_tick_sec: Hal.ticks_ms() / 1000, telem_head: 0, disk_msg: 0,
             web_url_len: 0, web_url_focus: 0, web_hist_len: 0, web_hist_idx: 0,
             web_link_cnt: 0, web_page_len: 0, web_scroll: 0,
-            hover_bar: 0, toast_id: 0, toast_ttl: 0
+            hover_bar: 0, toast_id: 0, toast_ttl: 0, clip_len: 0
         }
         web_navigate_str(mut os, "blood://home")
 
@@ -2808,6 +2828,7 @@ pub fn blood_kmain() -> u32 {
                             else if bi == 2 { web_navigate_str(mut os, "blood://sys") }
                             else if bi == 3 { web_navigate_str(mut os, "blood://files") }
                             else if bi == 4 { web_navigate_str(mut os, "file://index.html") }
+                            else if Hal.net_is_wifi() != 0 { web_navigate_str(mut os, "https://news.ycombinator.com") }
                             else { web_navigate_str(mut os, "http://info.cern.ch") }
                             os.web_url_focus = 0
                             redrawn = true
@@ -2914,11 +2935,11 @@ pub fn blood_kmain() -> u32 {
                         if t.cmd_len == 0 {
                             // no-op
                         } else if cmd_eq(sp, "help") {
-                            term_println(mut t, p0, "BloodOS v1.0.0 Shell Commands:", th.accent_hi, th)
-                            term_println(mut t, p0, "  ls | cat | wc | stat | head | tail | grep | find | reset-fs", th.text_main, th)
-                            term_println(mut t, p0, "  touch | rm | edit | cp | mv | write | echo | hexdump", th.text_main, th)
+                            term_println(mut t, p0, "BloodOS v1.1.0 Shell Commands:", th.accent_hi, th)
+                            term_println(mut t, p0, "  ls | cat | wc | stat | head | tail | grep | find | run <f>", th.text_main, th)
+                            term_println(mut t, p0, "  touch | rm | edit | cp | mv | write | echo | hexdump | diskdump", th.text_main, th)
                             term_println(mut t, p0, "  net | open <url> | tz <+N> | bright <20..100> | beep [Hz]", th.text_main, th)
-                            term_println(mut t, p0, "  save | load | lspci | mem | neofetch | uname | keymap | reboot", th.text_main, th)
+                            term_println(mut t, p0, "  save | load | reset-fs | lspci | mem | neofetch | uname | reboot", th.text_main, th)
                         } else if cmd_eq(sp, "save") {
                             if Hal.disk_save(os.theme_id) != 0 {
                                 term_print(mut t, p0, "Saved BloodFS + settings to ", th.ok_col, th)
@@ -3110,7 +3131,7 @@ pub fn blood_kmain() -> u32 {
                             if Hal.net_present() == 0 {
                                 term_println(mut t, p0, "Ethernet: No AR8152 NIC detected.", th.warn_col, th)
                             } else {
-                                term_print(mut t, p0, "AR8152 MAC: ", th.text_dim, th)
+                                term_print(mut t, p0, if Hal.net_is_wifi() != 0 { "Wi-Fi MAC:  " } else { "AR8152 MAC: " }, th.text_dim, th)
                                 for mi_u64 in 0..6 {
                                     let mi: u32 = mi_u64.to_u32()
                                     if mi > 0 { term_putc(mut t, p0, 58, th.text_dim, th) }
@@ -3118,9 +3139,9 @@ pub fn blood_kmain() -> u32 {
                                 }
                                 term_newline(mut t, p0, th)
                                 if Hal.net_link_up() == 0 {
-                                    term_println(mut t, p0, "Link: DOWN (plug in an Ethernet cable)", th.warn_col, th)
+                                    term_println(mut t, p0, if Hal.net_is_wifi() != 0 { "Wi-Fi: Offline" } else { "Link: DOWN (plug in an Ethernet cable)" }, th.warn_col, th)
                                 } else {
-                                    term_println(mut t, p0, "Link: UP (100Mbps) - running DHCP...", th.ok_col, th)
+                                    term_println(mut t, p0, if Hal.net_is_wifi() != 0 { "Wi-Fi: Connected (HTTPS ready)" } else { "Link: UP (100Mbps) - running DHCP..." }, th.ok_col, th)
                                     Hal.present_rect(p0.x, p0.y, p0.w, p0.h)
                                     if Hal.net_ip() != 0 || Hal.net_dhcp() != 0 {
                                         let ip: u32 = Hal.net_ip()
@@ -3193,6 +3214,102 @@ pub fn blood_kmain() -> u32 {
                                     Hal.set_brightness(v)
                                     term_println(mut t, p0, "Brightness updated.", th.ok_col, th)
                                     Hal.present()
+                                }
+                            }
+                        } else if cmd_eq(sp, "diskdump") {
+                            let lba: u32 = 0
+                            let ok_l: bool = true
+                            for ci in 0..arg_len {
+                                let d: u32 = Hal.mem_read(CMD_BUF + arg_start + ci)
+                                if d >= 48 && d <= 57 && lba <= 10000000 { lba = lba * 10 + (d - 48) } else { ok_l = false }
+                            }
+                            if !ok_l {
+                                term_println(mut t, p0, "usage: diskdump <lba>", th.warn_col, th)
+                            } else if Hal.disk_peek_sector(lba, SECTOR_BUF) == 0 {
+                                term_println(mut t, p0, "diskdump: read failed or no disk", th.accent_hi, th)
+                            } else {
+                                term_print(mut t, p0, "LBA ", th.accent_hi, th)
+                                term_print_u64(mut t, p0, lba.to_u64(), th.ok_col, th)
+                                term_println(mut t, p0, " (first 128 B, read-only):", th.text_dim, th)
+                                let off: u32 = 0
+                                while (off < 128) {
+                                    term_print_hex(mut t, p0, off, 4, th.text_dim, th)
+                                    term_print(mut t, p0, ": ", th.text_dim, th)
+                                    for b_u64 in 0..8 {
+                                        let b: u32 = b_u64.to_u32()
+                                        term_print_hex(mut t, p0, Hal.mem_read(SECTOR_BUF + off + b), 2, th.text_main, th)
+                                        term_putc(mut t, p0, 32, th.text_dim, th)
+                                    }
+                                    term_putc(mut t, p0, 124, th.accent_dim, th)
+                                    for b_u64 in 0..8 {
+                                        let b: u32 = b_u64.to_u32()
+                                        let c: u32 = Hal.mem_read(SECTOR_BUF + off + b)
+                                        term_putc(mut t, p0, if c >= 32 && c <= 126 { c } else { 46 }, th.ok_col, th)
+                                    }
+                                    term_println(mut t, p0, "|", th.accent_dim, th)
+                                    off += 8
+                                }
+                            }
+                        } else if cmd_eq(sp, "run") {
+                            let fid: u32 = fs_find_from_cmd(arg_start, arg_len)
+                            if fid >= FS_MAX_FILES {
+                                term_println(mut t, p0, "run: script not found", th.accent_hi, th)
+                            } else {
+                                let sz: u32 = fs_size(fid)
+                                let pos: u32 = 0
+                                while (pos < sz) {
+                                    let le: u32 = pos
+                                    while (le < sz && fs_data_read(fid, le) != 10) { le += 1 }
+                                    let ls: u32 = pos
+                                    while (ls < le && fs_data_read(fid, ls) == 32) { ls += 1 }
+                                    if ls < le && fs_data_read(fid, ls) != 35 { // skip empty & '#' comment
+                                        let sp2: u32 = ls
+                                        while (sp2 < le && fs_data_read(fid, sp2) != 32) { sp2 += 1 }
+                                        let wlen: u32 = sp2 - ls
+                                        let a_s: u32 = sp2
+                                        while (a_s < le && fs_data_read(fid, a_s) == 32) { a_s += 1 }
+                                        if ed_word_eq(fid, ls, wlen, "echo") {
+                                            for k in a_s..le { term_putc(mut t, p0, fs_data_read(fid, k), th.text_main, th) }
+                                            term_newline(mut t, p0, th)
+                                        } else if ed_word_eq(fid, ls, wlen, "beep") {
+                                            let fq: u32 = 880
+                                            if a_s < le {
+                                                let v: u32 = 0
+                                                let ok_b: bool = true
+                                                for k in a_s..le {
+                                                    let d: u32 = fs_data_read(fid, k)
+                                                    if d >= 48 && d <= 57 && v <= 20000 { v = v * 10 + (d - 48) } else { ok_b = false }
+                                                }
+                                                if ok_b && v >= 20 && v <= 20000 { fq = v }
+                                            }
+                                            Hal.beep(fq, 100)
+                                        } else if ed_word_eq(fid, ls, wlen, "sleep") {
+                                            let ms_v: u32 = 100
+                                            if a_s < le {
+                                                let v: u32 = 0
+                                                let ok_s: bool = true
+                                                for k in a_s..le {
+                                                    let d: u32 = fs_data_read(fid, k)
+                                                    if d >= 48 && d <= 57 && v <= 2000 { v = v * 10 + (d - 48) } else { ok_s = false }
+                                                }
+                                                if ok_s && v > 0 && v <= 2000 { ms_v = v }
+                                            }
+                                            Hal.present_rect(p0.x, p0.y, p0.w, p0.h)
+                                            Hal.delay_ms(ms_v)
+                                        } else if ed_word_eq(fid, ls, wlen, "clear") {
+                                            term_clear_body(mut t, p0, th)
+                                        } else if ed_word_eq(fid, ls, wlen, "ls") {
+                                            for id in 0..FS_MAX_FILES {
+                                                if fs_used(id) != 0 {
+                                                    term_print(mut t, p0, "  ", th.text_dim, th)
+                                                    let nl: u32 = fs_name_len(id)
+                                                    for ci in 0..nl { term_putc(mut t, p0, fs_name_byte(id, ci), th.text_main, th) }
+                                                    term_newline(mut t, p0, th)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    pos = if le < sz { le + 1 } else { sz }
                                 }
                             }
                         } else if cmd_eq(sp, "beep") {
@@ -3424,7 +3541,7 @@ pub fn blood_kmain() -> u32 {
                         } else if cmd_eq(sp, "neofetch") || cmd_eq(sp, "info") {
                             term_neofetch(mut t, p0, w, h, os, th)
                         } else if cmd_eq(sp, "uname") {
-                            term_println(mut t, p0, "BloodOS 1.0.0 x86_64 Blood-0.0.28 AHCI+BloodFSv2+BloodWeb", th.text_main, th)
+                            term_println(mut t, p0, if Hal.net_is_wifi() != 0 { "BloodOS 1.1.0 x86_64 Blood-0.0.28 Wi-Fi+HTTPS+BloodWeb" } else { "BloodOS 1.1.0 x86_64 Blood-0.0.28 Bare-Metal AHCI+BloodWeb" }, th.text_main, th)
                         } else if cmd_eq(sp, "uptime") {
                             term_print(mut t, p0, "up ", th.text_dim, th)
                             term_print_u64(mut t, p0, os.uptime_sec.to_u64(), th.ok_col, th)
@@ -3474,6 +3591,21 @@ pub fn blood_kmain() -> u32 {
                                     Hal.present_rect(p1.cx, c3y, p1.cw, ch_c)
                                 }
                             }
+                        }
+                    } else if key == KEY_CTRL_V {
+                        if os.clip_len > 0 {
+                            if t.scroll > 0 { t.scroll = 0; term_render(t, p0, th) }
+                            term_erase_cursor(t, p0, th)
+                            for ci in 0..os.clip_len {
+                                let ch: u32 = Hal.mem_read(CLIP_BUF + ci)
+                                if ch >= 32 && ch <= 126 && t.cmd_len < CMD_MAX && t.col + 2 < t.max_cols {
+                                    Hal.mem_write(CMD_BUF + t.cmd_len, ch)
+                                    t.cmd_len += 1
+                                    term_putc(mut t, p0, ch, th.text_main, th)
+                                }
+                            }
+                            term_draw_cursor(t, p0, th)
+                            Hal.present_rect(p0.x, p0.y, p0.w, p0.h)
                         }
                     } else if key == 9 {
                         term_tab_complete(mut t, p0, th)
@@ -3557,7 +3689,24 @@ pub fn blood_kmain() -> u32 {
                         if os.ed_cursor > sz { os.ed_cursor = sz }
                         let changed: bool = false
                         let moved_cur: bool = false
-                        if key == KEY_LEFT {
+                        if key == KEY_CTRL_C {
+                            // Copy current line to global clipboard
+                            let col_c: u32 = ed_cursor_col(fid, os.ed_cursor)
+                            let ls: u32 = os.ed_cursor - col_c
+                            let le: u32 = ls
+                            while (le < sz && fs_data_read(fid, le) != 10) { le += 1 }
+                            let cl: u32 = if le - ls > CLIP_CAP { CLIP_CAP } else { le - ls }
+                            for ci in 0..cl { Hal.mem_write(CLIP_BUF + ci, fs_data_read(fid, ls + ci)) }
+                            os.clip_len = cl
+                            show_toast(mut os, 9, w, h, th)
+                        } else if key == KEY_CTRL_V {
+                            for ci in 0..os.clip_len {
+                                let ch: u32 = Hal.mem_read(CLIP_BUF + ci)
+                                if ch == 10 || (ch >= 32 && ch <= 126) {
+                                    if ed_insert_char(fid, mut os, ch) { changed = true }
+                                }
+                            }
+                        } else if key == KEY_LEFT {
                             if os.ed_cursor > 0 { os.ed_cursor -= 1; moved_cur = true }
                         } else if key == KEY_RIGHT {
                             if os.ed_cursor < sz { os.ed_cursor += 1; moved_cur = true }
@@ -3604,6 +3753,16 @@ pub fn blood_kmain() -> u32 {
                                 draw_web_body(p0, mut os, th)
                                 Hal.present_rect(p0.cx, p0.cy, p0.cw, 34)
                             }
+                        } else if key == KEY_CTRL_V {
+                            for ci in 0..os.clip_len {
+                                let ch: u32 = Hal.mem_read(CLIP_BUF + ci)
+                                if ch >= 32 && ch <= 126 && os.web_url_len < WEB_URL_MAX {
+                                    Hal.mem_write(WEB_URL_BUF + os.web_url_len, ch)
+                                    os.web_url_len += 1
+                                }
+                            }
+                            draw_web_body(p0, mut os, th)
+                            Hal.present_rect(p0.cx, p0.cy, p0.cw, 34)
                         } else if key >= 32 && key <= 126 {
                             if os.web_url_len < WEB_URL_MAX {
                                 Hal.mem_write(WEB_URL_BUF + os.web_url_len, key)

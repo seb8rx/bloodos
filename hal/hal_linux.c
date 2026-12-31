@@ -1,0 +1,913 @@
+/*
+ * BloodOS v1.1.0 Linux Framebuffer + Wi-Fi HAL (hal_linux.c)
+ * Runs the EXACT SAME 100% Blood kernel (kernel/lib.blood) directly on /dev/fb0
+ * with /dev/input/event* keyboard/touchpad, real Wi-Fi + HTTPS (curl), and disk persistence!
+ */
+
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <time.h>
+#include <dirent.h>
+#include <errno.h>
+#include <signal.h>
+#include <strings.h>
+#include <termios.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/reboot.h>
+#include <sys/wait.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <net/if.h>
+#include <linux/fb.h>
+#include <linux/input.h>
+#include <linux/kd.h>
+
+#include "font8x16.h"
+
+extern uint32_t blood_kmain(void);
+
+/* ---- Framebuffer & Graphics ---- */
+#define MAX_BB_PIXELS (1920u * 1080u)
+static uint32_t g_backbuf[MAX_BB_PIXELS];
+static uint32_t g_wallbuf[MAX_BB_PIXELS];
+static bool     g_wall_ready = false;
+static uint32_t g_wall_cached_theme = 99;
+
+static uint32_t *g_fb_vram = NULL;
+static uint32_t  g_fb_w = 1024, g_fb_h = 768, g_fb_stride = 1024;
+static uint32_t  g_r_shift = 16, g_g_shift = 8, g_b_shift = 0;
+static bool      g_native_rgb = true;
+static uint32_t  g_cursor_accent = 0xDC1F3A;
+static uint32_t  g_brightness = 100u;
+
+/* ---- Cursor ---- */
+#define CUR_W 12
+#define CUR_H 18
+static const uint16_t cursor_mask[CUR_H] = {
+    0x800, 0xC00, 0xE00, 0xF00, 0xF80, 0xFC0, 0xFE0, 0xFF0, 0xFF8,
+    0xFFC, 0xFFE, 0xFE0, 0xEF0, 0xCF0, 0x878, 0x078, 0x03C, 0x03C
+};
+static const uint16_t cursor_fill[CUR_H] = {
+    0x000, 0x400, 0x600, 0x700, 0x780, 0x7C0, 0x7E0, 0x7F0, 0x7F8,
+    0x7FC, 0x7C0, 0x6C0, 0x460, 0x060, 0x030, 0x030, 0x018, 0x000
+};
+static int32_t g_mouse_x = 512, g_mouse_y = 384;
+static int32_t g_click_x = 512, g_click_y = 384;
+static uint32_t g_mouse_buttons = 0;
+static bool g_mouse_moved = false, g_mouse_clicked = false;
+static int32_t g_cur_drawn_x = -1, g_cur_drawn_y = -1;
+
+/* ---- Input (/dev/input/event*) ---- */
+#define MAX_EV_FDS 16
+static int  g_ev_fds[MAX_EV_FDS];
+static int  g_ev_abs_x[MAX_EV_FDS], g_ev_abs_y[MAX_EV_FDS];
+static int  g_ev_abs_minx[MAX_EV_FDS], g_ev_abs_miny[MAX_EV_FDS];
+static int  g_ev_abs_maxx[MAX_EV_FDS], g_ev_abs_maxy[MAX_EV_FDS];
+static bool g_ev_is_abs[MAX_EV_FDS];
+static bool g_ev_abs_valid_x[MAX_EV_FDS], g_ev_abs_valid_y[MAX_EV_FDS];
+static int  g_ev_cnt = 0;
+static int  g_tty_fd = -1;
+static struct termios g_orig_term;
+static bool g_have_term = false;
+
+static void linux_restore_tty(void) {
+    for (int i = 0; i < g_ev_cnt; i++) {
+        (void)ioctl(g_ev_fds[i], EVIOCGRAB, 0);
+        close(g_ev_fds[i]);
+    }
+    g_ev_cnt = 0;
+    if (g_tty_fd >= 0) {
+        (void)ioctl(g_tty_fd, KDSETMODE, KD_TEXT);
+        if (g_have_term) (void)tcsetattr(g_tty_fd, TCSANOW, &g_orig_term);
+        const char *show_cur = "\033[?25h";
+        (void)write(g_tty_fd, show_cur, 6);
+        close(g_tty_fd);
+        g_tty_fd = -1;
+    }
+}
+
+#define KBD_RING_SIZE 128
+static uint32_t g_kbd_ring[KBD_RING_SIZE];
+static uint32_t g_kbd_head = 0, g_kbd_tail = 0;
+static bool g_shift = false, g_ctrl = false, g_altgr = false;
+static uint32_t g_keymap = 1; /* 1 = DE, 0 = US */
+
+/* ---- Static Kernel Storage (256 KB) ---- */
+static uint8_t g_scratch_mem[262144];
+static uint32_t g_saved_theme = 0;
+static uint32_t g_saved_keymap = 1;
+static uint32_t g_tz_enc = 13; /* UTC+1 */
+static uint32_t g_net_err = 0;
+
+/* ---- System Info ---- */
+static char     g_cpu_brand[64] = "x86_64 Processor";
+static uint32_t g_cpu_brand_len = 16;
+static uint32_t g_ram_usable_mb = 3541;
+static uint32_t g_ram_total_mb  = 4096;
+
+struct PciDev { uint8_t bus, slot, func, cls, sub; uint16_t ven, dev; };
+static struct PciDev g_pci_devs[64];
+static uint32_t g_pci_count = 0;
+
+static char     g_disk_model[41] = "Linux SATA Storage (/var/lib/bloodos)";
+static uint32_t g_disk_model_len = 37;
+static uint32_t g_disk_gb = 500;
+
+/* ---- Blood Runtime Hooks & TLS ---- */
+__thread void *__blood_arena_base = NULL;
+__thread void *__blood_arena_drops = NULL;
+__thread uint64_t __blood_arena_wm = 0;
+__thread uint8_t __blood_rt_tls[512];
+
+const uint64_t __blood_arena_cap = 0;
+__attribute__((aligned(64))) uint8_t __blood_buf_empty[8] = {0};
+
+void __blood_export_enter(void *frame, void *fn_id, uint64_t flags) { (void)frame; (void)fn_id; (void)flags; }
+void __blood_export_leave(void *frame) { (void)frame; }
+void __blood_arena_restore(uint64_t wm) { __blood_arena_wm = wm; }
+void __blood_arena_foreign_exit(void) {}
+
+static void blood_panic(const char *msg) {
+    fprintf(stderr, "[BloodOS Wi-Fi] PANIC: %s\n", msg ? msg : "unknown");
+    exit(1);
+}
+void __blood_trap_integer_overflow(void *loc) { (void)loc; blood_panic("integer overflow"); }
+void __blood_trap_division_by_zero(void *loc) { (void)loc; blood_panic("division by zero"); }
+void __blood_trap_shift_out_of_bounds(void *loc) { (void)loc; blood_panic("shift out of bounds"); }
+void __blood_trap_bounds_check(void *loc) { (void)loc; blood_panic("bounds check"); }
+void __blood_trap_bounds(void *loc, uint64_t i, uint64_t n) { (void)loc; (void)i; (void)n; blood_panic("bounds"); }
+void __blood_trap_assertion_failed(void *loc) { (void)loc; blood_panic("assertion failed"); }
+void __blood_trap_arena_out_of_memory(void *loc) { (void)loc; blood_panic("arena oom"); }
+void __blood_trap_heap_budget_exceeded(void *loc) { (void)loc; blood_panic("heap budget"); }
+void __blood_trap_utf8_boundary(void *loc) { (void)loc; blood_panic("utf8 boundary"); }
+
+/* ---- Time & Delay ---- */
+uint64_t hal_ticks_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+void hal_delay_ms(uint32_t ms) {
+    struct timespec req;
+    req.tv_sec  = (time_t)(ms / 1000u);
+    req.tv_nsec = (long)((ms % 1000u) * 1000000u);
+    while (nanosleep(&req, &req) != 0 && errno == EINTR) {}
+}
+uint64_t hal_rdtsc(void) {
+    uint32_t lo, hi;
+    __asm__ volatile ("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+void hal_cpu_pause(void) { __asm__ volatile ("pause"); }
+
+void hal_beep(uint32_t freq_hz, uint32_t ms) {
+    if (freq_hz < 20u || freq_hz > 20000u || ms == 0) return;
+    if (ms > 1000u) ms = 1000u;
+    int fd = open("/dev/tty0", O_WRONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        (void)ioctl(fd, KIOCSOUND, (int)(1193180u / freq_hz));
+        hal_delay_ms(ms);
+        (void)ioctl(fd, KIOCSOUND, 0);
+        close(fd);
+    }
+}
+
+void hal_serial_write_byte(uint8_t b) { (void)b; }
+void hal_reboot(void) {
+    linux_restore_tty();
+    sync();
+    execlp("reboot", "reboot", (char *)NULL);
+    (void)reboot(RB_AUTOBOOT);
+    exit(0);
+}
+void hal_halt(void) {
+    linux_restore_tty();
+    sync();
+    execlp("poweroff", "poweroff", (char *)NULL);
+    (void)reboot(RB_POWER_OFF);
+    exit(0);
+}
+
+/* ---- RTC ---- */
+static struct tm get_utc_tm(void) {
+    time_t now = time(NULL);
+    struct tm t;
+    gmtime_r(&now, &t);
+    return t;
+}
+uint32_t hal_rtc_hour(void)  { return (uint32_t)get_utc_tm().tm_hour; }
+uint32_t hal_rtc_min(void)   { return (uint32_t)get_utc_tm().tm_min; }
+uint32_t hal_rtc_sec(void)   { return (uint32_t)get_utc_tm().tm_sec; }
+uint32_t hal_rtc_day(void)   { return (uint32_t)get_utc_tm().tm_mday; }
+uint32_t hal_rtc_month(void) { return (uint32_t)(get_utc_tm().tm_mon + 1); }
+uint32_t hal_rtc_year(void)  { return (uint32_t)(get_utc_tm().tm_year + 1900); }
+
+/* ---- Graphics Helpers ---- */
+static inline uint32_t pack_color(uint32_t rgb) {
+    if (g_native_rgb) return rgb;
+    return (((rgb >> 16) & 0xFFu) << g_r_shift) | (((rgb >> 8) & 0xFFu) << g_g_shift) | ((rgb & 0xFFu) << g_b_shift);
+}
+static inline uint32_t blend_rgb(uint32_t bg, uint32_t fg, uint32_t alpha) {
+    uint32_t inv = 255u - alpha;
+    uint32_t r = (((fg >> 16) & 0xFFu) * alpha + ((bg >> 16) & 0xFFu) * inv) >> 8;
+    uint32_t g = (((fg >> 8) & 0xFFu) * alpha + ((bg >> 8) & 0xFFu) * inv) >> 8;
+    uint32_t b = ((fg & 0xFFu) * alpha + (bg & 0xFFu) * inv) >> 8;
+    return (r << 16) | (g << 8) | b;
+}
+static inline uint32_t scale_rgb_brightness(uint32_t c, uint32_t s256) {
+    uint32_t r = (((c >> 16) & 0xFFu) * s256) >> 8;
+    uint32_t g = (((c >> 8) & 0xFFu) * s256) >> 8;
+    uint32_t b = ((c & 0xFFu) * s256) >> 8;
+    return (r << 16) | (g << 8) | b;
+}
+
+uint32_t hal_fb_width(void)  { return g_fb_w; }
+uint32_t hal_fb_height(void) { return g_fb_h; }
+void hal_set_cursor_accent(uint32_t col) { g_cursor_accent = col; }
+uint32_t hal_get_brightness(void) { return g_brightness; }
+void hal_set_brightness(uint32_t pct) { if (pct < 20u) pct = 20u; if (pct > 100u) pct = 100u; g_brightness = pct; }
+
+void hal_put_pixel(uint32_t x, uint32_t y, uint32_t color) {
+    if (x < g_fb_w && y < g_fb_h) g_backbuf[y * g_fb_w + x] = color;
+}
+void hal_blend_pixel(uint32_t x, uint32_t y, uint32_t color, uint32_t alpha) {
+    if (x >= g_fb_w || y >= g_fb_h || alpha == 0) return;
+    if (alpha >= 255) { g_backbuf[y * g_fb_w + x] = color; return; }
+    uint32_t idx = y * g_fb_w + x;
+    g_backbuf[idx] = blend_rgb(g_backbuf[idx], color, alpha);
+}
+void hal_fill_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t color) {
+    if (w == 0 || h == 0 || x >= g_fb_w || y >= g_fb_h) return;
+    uint64_t ex = (uint64_t)x + (uint64_t)w, ey = (uint64_t)y + (uint64_t)h;
+    uint32_t max_x = (ex > g_fb_w) ? g_fb_w : (uint32_t)ex;
+    uint32_t max_y = (ey > g_fb_h) ? g_fb_h : (uint32_t)ey;
+    for (uint32_t py = y; py < max_y; py++) {
+        uint32_t *row = g_backbuf + py * g_fb_w;
+        for (uint32_t px = x; px < max_x; px++) row[px] = color;
+    }
+}
+void hal_blend_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t color, uint32_t alpha) {
+    if (w == 0 || h == 0 || x >= g_fb_w || y >= g_fb_h || alpha == 0) return;
+    if (alpha >= 255) { hal_fill_rect(x, y, w, h, color); return; }
+    uint64_t ex = (uint64_t)x + (uint64_t)w, ey = (uint64_t)y + (uint64_t)h;
+    uint32_t max_x = (ex > g_fb_w) ? g_fb_w : (uint32_t)ex;
+    uint32_t max_y = (ey > g_fb_h) ? g_fb_h : (uint32_t)ey;
+    uint32_t inv = 255u - alpha;
+    uint32_t fr = ((color >> 16) & 0xFFu) * alpha, fg = ((color >> 8) & 0xFFu) * alpha, fb = (color & 0xFFu) * alpha;
+    for (uint32_t py = y; py < max_y; py++) {
+        uint32_t *row = g_backbuf + py * g_fb_w;
+        for (uint32_t px = x; px < max_x; px++) {
+            uint32_t bg = row[px];
+            row[px] = (((fr + ((bg >> 16) & 0xFFu) * inv) >> 8) << 16) |
+                      (((fg + ((bg >> 8) & 0xFFu) * inv) >> 8) << 8) |
+                      ((fb + (bg & 0xFFu) * inv) >> 8);
+        }
+    }
+}
+void hal_draw_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t color) {
+    if (w == 0 || h == 0) return;
+    hal_fill_rect(x, y, w, 1, color); hal_fill_rect(x, y + h - 1, w, 1, color);
+    hal_fill_rect(x, y, 1, h, color); hal_fill_rect(x + w - 1, y, 1, h, color);
+}
+void hal_fill_rounded_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t r, uint32_t color) {
+    if (w == 0 || h == 0) return;
+    if (r == 0 || r * 2 >= w || r * 2 >= h) { hal_fill_rect(x, y, w, h, color); return; }
+    hal_fill_rect(x, y + r, w, h - 2 * r, color);
+    for (uint32_t dy = 0; dy < r; dy++) {
+        uint32_t dist = r - dy, inset = 0;
+        while (inset < r && (r - inset) * (r - inset) + dist * dist > r * r) inset++;
+        hal_fill_rect(x + inset, y + dy, w - 2 * inset, 1, color);
+        hal_fill_rect(x + inset, y + h - 1 - dy, w - 2 * inset, 1, color);
+    }
+}
+void hal_blend_rounded_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t r, uint32_t color, uint32_t alpha) {
+    if (w == 0 || h == 0 || alpha == 0) return;
+    if (r == 0 || r * 2 >= w || r * 2 >= h) { hal_blend_rect(x, y, w, h, color, alpha); return; }
+    hal_blend_rect(x, y + r, w, h - 2 * r, color, alpha);
+    for (uint32_t dy = 0; dy < r; dy++) {
+        uint32_t dist = r - dy, inset = 0;
+        while (inset < r && (r - inset) * (r - inset) + dist * dist > r * r) inset++;
+        hal_blend_rect(x + inset, y + dy, w - 2 * inset, 1, color, alpha);
+        hal_blend_rect(x + inset, y + h - 1 - dy, w - 2 * inset, 1, color, alpha);
+    }
+}
+void hal_draw_rounded_border(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t r, uint32_t color) {
+    if (w < 4 || h < 4) return;
+    if (r * 2 >= w || r * 2 >= h) { hal_draw_rect(x, y, w, h, color); return; }
+    hal_fill_rect(x + r, y, w - 2 * r, 2, color); hal_fill_rect(x + r, y + h - 2, w - 2 * r, 2, color);
+    hal_fill_rect(x, y + r, 2, h - 2 * r, color); hal_fill_rect(x + w - 2, y + r, 2, h - 2 * r, color);
+    for (uint32_t dy = 0; dy < r; dy++) {
+        uint32_t dist = r - dy, inset = 0;
+        while (inset < r && (r - inset) * (r - inset) + dist * dist > r * r) inset++;
+        hal_fill_rect(x + inset, y + dy, 2, 1, color); hal_fill_rect(x + w - 2 - inset, y + dy, 2, 1, color);
+        hal_fill_rect(x + inset, y + h - 1 - dy, 2, 1, color); hal_fill_rect(x + w - 2 - inset, y + h - 1 - dy, 2, 1, color);
+    }
+}
+void hal_draw_shadow(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t r) {
+    hal_blend_rounded_rect(x + 8, y + 12, w, h, r + 4, 0x000000, 42);
+    hal_blend_rounded_rect(x + 4, y + 7,  w, h, r + 2, 0x000000, 72);
+    hal_blend_rounded_rect(x + 2, y + 3,  w, h, r + 1, 0x000000, 105);
+}
+void hal_draw_wallpaper(uint32_t theme_id) {
+    if (!g_wall_ready || g_wall_cached_theme != theme_id) {
+        uint32_t br = 8, bg = 8, bb = 10, gr = 86, gg = 12, gb = 24, dot_c = 0xDC1F3A;
+        if (theme_id == 1)      { br = 18; bg = 21; bb = 28; gr = 74; gg = 30; gb = 38; dot_c = 0xE06C75; }
+        else if (theme_id == 2) { br = 12; bg = 13; bb = 24; gr = 82; gg = 22; gb = 58; dot_c = 0xF7768E; }
+        else if (theme_id == 3) { br = 10; bg = 8;  bb = 6;  gr = 82; gg = 48; gb = 8;  dot_c = 0xF59E0B; }
+        uint32_t cx1 = g_fb_w / 2, cy1 = (g_fb_h * 7) / 8, cx2 = (g_fb_w * 4) / 5, cy2 = g_fb_h / 5;
+        uint64_t max_r2 = (uint64_t)g_fb_w * (uint64_t)g_fb_w / 2 + 1;
+        uint64_t inv_scale = (255ull << 24) / max_r2;
+        for (uint32_t y = 0; y < g_fb_h; y++) {
+            uint32_t *row = g_wallbuf + y * g_fb_w;
+            int64_t dy1 = (int64_t)y - (int64_t)cy1, dy2 = (int64_t)y - (int64_t)cy2;
+            uint64_t dy1_2 = (uint64_t)(dy1 * dy1) * 2, dy2_2 = (uint64_t)(dy2 * dy2) * 3;
+            for (uint32_t x = 0; x < g_fb_w; x++) {
+                int64_t dx1 = (int64_t)x - (int64_t)cx1, dx2 = (int64_t)x - (int64_t)cx2;
+                uint64_t d1 = (uint64_t)(dx1 * dx1) + dy1_2, d2 = (uint64_t)(dx2 * dx2) + dy2_2;
+                uint32_t g1 = 0, g2 = 0;
+                if (d1 < max_r2) { uint32_t inv = (uint32_t)(((max_r2 - d1) * inv_scale) >> 24); if (inv > 255u) inv = 255u; g1 = (inv * inv) >> 8; }
+                if (d2 < max_r2) { uint32_t inv = (uint32_t)(((max_r2 - d2) * inv_scale) >> 24); if (inv > 255u) inv = 255u; g2 = (inv * inv) >> 9; }
+                uint32_t glow = g1 + g2; if (glow > 255u) glow = 255u;
+                uint32_t r = br + ((glow * gr) >> 8), g = bg + ((glow * gg) >> 8), b = bb + ((glow * gb) >> 8);
+                if (r > 255u) r = 255u; if (g > 255u) g = 255u; if (b > 255u) b = 255u;
+                row[x] = (r << 16) | (g << 8) | b;
+            }
+        }
+        for (uint32_t y = 52; y + 16 < g_fb_h; y += 28)
+            for (uint32_t x = 24; x + 24 < g_fb_w; x += 28) {
+                g_wallbuf[y * g_fb_w + x] = blend_rgb(g_wallbuf[y * g_fb_w + x], dot_c, 48);
+                g_wallbuf[y * g_fb_w + x + 1] = blend_rgb(g_wallbuf[y * g_fb_w + x + 1], dot_c, 22);
+            }
+        g_wall_cached_theme = theme_id;
+        g_wall_ready = true;
+    }
+    memcpy(g_backbuf, g_wallbuf, (size_t)g_fb_w * (size_t)g_fb_h * 4u);
+}
+void hal_restore_wallpaper_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    if (!g_wall_ready || w == 0 || h == 0 || x >= g_fb_w || y >= g_fb_h) return;
+    uint64_t ex = (uint64_t)x + (uint64_t)w, ey = (uint64_t)y + (uint64_t)h;
+    uint32_t max_x = (ex > g_fb_w) ? g_fb_w : (uint32_t)ex;
+    uint32_t max_y = (ey > g_fb_h) ? g_fb_h : (uint32_t)ey;
+    uint32_t bw = (max_x - x) * 4u;
+    for (uint32_t py = y; py < max_y; py++)
+        memcpy(g_backbuf + py * g_fb_w + x, g_wallbuf + py * g_fb_w + x, bw);
+}
+void hal_draw_char(uint32_t x, uint32_t y, uint32_t ch, uint32_t fg, uint32_t bg, uint32_t scale) {
+    if (scale == 0) scale = 1;
+    uint32_t idx = (ch >= 32 && ch <= 126) ? (ch - 32) : 0;
+    for (uint32_t row = 0; row < 16; row++) {
+        uint8_t bits = font8x16[idx][row];
+        for (uint32_t col = 0; col < 8; col++) {
+            uint32_t c = (bits & (0x80u >> col)) ? fg : bg;
+            if (scale == 1) hal_put_pixel(x + col, y + row, c);
+            else hal_fill_rect(x + col * scale, y + row * scale, scale, scale, c);
+        }
+    }
+}
+void hal_draw_char_trans(uint32_t x, uint32_t y, uint32_t ch, uint32_t fg, uint32_t scale) {
+    if (scale == 0) scale = 1;
+    uint32_t idx = (ch >= 32 && ch <= 126) ? (ch - 32) : 0;
+    for (uint32_t row = 0; row < 16; row++) {
+        uint8_t bits = font8x16[idx][row];
+        for (uint32_t col = 0; col < 8; col++) {
+            if (bits & (0x80u >> col)) {
+                if (scale == 1) hal_put_pixel(x + col, y + row, fg);
+                else hal_fill_rect(x + col * scale, y + row * scale, scale, scale, fg);
+            }
+        }
+    }
+}
+
+static void blit_row(uint32_t *dst, const uint32_t *src, uint32_t count) {
+    if (g_brightness >= 100u && g_native_rgb) {
+        memcpy(dst, src, (size_t)count * 4u);
+    } else if (g_brightness >= 100u) {
+        for (uint32_t i = 0; i < count; i++) dst[i] = pack_color(src[i]);
+    } else {
+        uint32_t s256 = (g_brightness * 256u) / 100u;
+        for (uint32_t i = 0; i < count; i++) dst[i] = pack_color(scale_rgb_brightness(src[i], s256));
+    }
+}
+static void vram_restore_rect(int32_t rx, int32_t ry, int32_t rw, int32_t rh) {
+    if (!g_fb_vram) return;
+    if (rx < 0) { rw += rx; rx = 0; }
+    if (ry < 0) { rh += ry; ry = 0; }
+    if (rw <= 0 || rh <= 0) return;
+    uint32_t max_x = ((uint32_t)(rx + rw) > g_fb_w) ? g_fb_w : (uint32_t)(rx + rw);
+    uint32_t max_y = ((uint32_t)(ry + rh) > g_fb_h) ? g_fb_h : (uint32_t)(ry + rh);
+    if ((uint32_t)rx >= max_x || (uint32_t)ry >= max_y) return;
+    uint32_t count = max_x - (uint32_t)rx;
+    for (uint32_t y = (uint32_t)ry; y < max_y; y++)
+        blit_row(g_fb_vram + y * g_fb_stride + (uint32_t)rx, g_backbuf + y * g_fb_w + (uint32_t)rx, count);
+}
+static void vram_draw_cursor(int32_t cx, int32_t cy) {
+    if (!g_fb_vram) return;
+    uint32_t c_fill = pack_color(0xF5F3EF), c_edge = pack_color(g_cursor_accent);
+    for (int32_t dy = 0; dy < CUR_H; dy++) {
+        int32_t py = cy + dy;
+        if (py < 0 || (uint32_t)py >= g_fb_h) continue;
+        uint32_t *row = g_fb_vram + (uint32_t)py * g_fb_stride;
+        for (int32_t dx = 0; dx < CUR_W; dx++) {
+            int32_t px = cx + dx;
+            if (px < 0 || (uint32_t)px >= g_fb_w) continue;
+            uint16_t bit = (uint16_t)(0x800u >> dx);
+            if (cursor_fill[dy] & bit) row[px] = c_fill;
+            else if (cursor_mask[dy] & bit) row[px] = c_edge;
+        }
+    }
+    g_cur_drawn_x = cx; g_cur_drawn_y = cy;
+}
+void hal_present(void) {
+    if (!g_fb_vram) return;
+    for (uint32_t y = 0; y < g_fb_h; y++) blit_row(g_fb_vram + y * g_fb_stride, g_backbuf + y * g_fb_w, g_fb_w);
+    vram_draw_cursor(g_mouse_x, g_mouse_y);
+}
+void hal_present_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    if (!g_fb_vram) return;
+    if (g_cur_drawn_x >= 0 && (g_cur_drawn_x != g_mouse_x || g_cur_drawn_y != g_mouse_y))
+        vram_restore_rect(g_cur_drawn_x, g_cur_drawn_y, CUR_W, CUR_H);
+    vram_restore_rect((int32_t)x, (int32_t)y, (int32_t)w, (int32_t)h);
+    vram_draw_cursor(g_mouse_x, g_mouse_y);
+}
+void hal_present_cursor(void) {
+    if (!g_fb_vram) return;
+    if (g_cur_drawn_x >= 0) vram_restore_rect(g_cur_drawn_x, g_cur_drawn_y, CUR_W, CUR_H);
+    vram_draw_cursor(g_mouse_x, g_mouse_y);
+}
+
+/* ---- Linux evdev Input (Keyboard DE/US + Touchpad/Mouse) ---- */
+static const char ev_us_lo[128] = {
+    0, 27, '1','2','3','4','5','6','7','8','9','0','-','=','\b',
+    '\t','q','w','e','r','t','y','u','i','o','p','[',']','\n',
+    0,'a','s','d','f','g','h','j','k','l',';','\'','`',
+    0,'\\','z','x','c','v','b','n','m',',','.','/', 0, '*', 0, ' '
+};
+static const char ev_us_hi[128] = {
+    0, 27, '!','@','#','$','%','^','&','*','(',')','_','+','\b',
+    '\t','Q','W','E','R','T','Y','U','I','O','P','{','}','\n',
+    0,'A','S','D','F','G','H','J','K','L',':','"','~',
+    0,'|','Z','X','C','V','B','N','M','<','>','?', 0, '*', 0, ' '
+};
+static const char ev_de_lo[128] = {
+    0, 27, '1','2','3','4','5','6','7','8','9','0','-','\'','\b',
+    '\t','q','w','e','r','t','z','u','i','o','p','[','+','\n',
+    0,'a','s','d','f','g','h','j','k','l',';','\'','^',
+    0,'#','y','x','c','v','b','n','m',',','.','-', 0, '*', 0, ' ',
+    [86] = '<'
+};
+static const char ev_de_hi[128] = {
+    0, 27, '!','"','#','$','%','&','/','(',')','=','?','`','\b',
+    '\t','Q','W','E','R','T','Z','U','I','O','P','{','*','\n',
+    0,'A','S','D','F','G','H','J','K','L',':','"','~',
+    0,'\'','Y','X','C','V','B','N','M',';',':','_', 0, '*', 0, ' ',
+    [86] = '>'
+};
+static const char ev_de_altgr[128] = {
+    [8] = '{', [9] = '[', [10] = ']', [11] = '}', [12] = '\\',
+    [16] = '@', [27] = '~', [86] = '|'
+};
+
+static void kbd_push(uint32_t k) {
+    uint32_t nxt = (g_kbd_head + 1u) & (KBD_RING_SIZE - 1u);
+    if (nxt != g_kbd_tail) { g_kbd_ring[g_kbd_head] = k; g_kbd_head = nxt; }
+}
+
+static void poll_evdev(void) {
+    struct input_event ev;
+    for (int i = 0; i < g_ev_cnt; i++) {
+        while (read(g_ev_fds[i], &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+            if (ev.type == EV_KEY) {
+                if (ev.code == BTN_TOUCH) {
+                    if (ev.value == 0) { g_ev_abs_valid_x[i] = false; g_ev_abs_valid_y[i] = false; }
+                    continue;
+                }
+                if (ev.code == BTN_LEFT) {
+                    if (ev.value == 1) { g_mouse_buttons |= 1u; g_click_x = g_mouse_x; g_click_y = g_mouse_y; g_mouse_clicked = true; }
+                    else if (ev.value == 0) g_mouse_buttons &= ~1u;
+                    continue;
+                }
+                if (ev.code == KEY_LEFTSHIFT || ev.code == KEY_RIGHTSHIFT) { g_shift = (ev.value != 0); continue; }
+                if (ev.code == KEY_LEFTCTRL  || ev.code == KEY_RIGHTCTRL)  { g_ctrl  = (ev.value != 0); continue; }
+                if (ev.code == KEY_RIGHTALT) { g_altgr = (ev.value != 0); continue; }
+                if (ev.value == 0) continue; /* key release */
+
+                if (ev.code == KEY_UP)       { kbd_push(128); continue; }
+                if (ev.code == KEY_DOWN)     { kbd_push(129); continue; }
+                if (ev.code == KEY_LEFT)     { kbd_push(130); continue; }
+                if (ev.code == KEY_RIGHT)    { kbd_push(131); continue; }
+                if (ev.code == KEY_PAGEUP)   { kbd_push(145); continue; }
+                if (ev.code == KEY_PAGEDOWN) { kbd_push(146); continue; }
+                if (ev.code >= KEY_F1 && ev.code <= KEY_F10) { kbd_push(132u + (ev.code - KEY_F1)); continue; }
+                if (g_ctrl) {
+                    if (ev.code == KEY_S) kbd_push(142);
+                    else if (ev.code == KEY_L) kbd_push(143);
+                    else if (ev.code == KEY_C) kbd_push(144);
+                    else if (ev.code == KEY_V) kbd_push(147);
+                    continue;
+                }
+                if (ev.code < 128) {
+                    char c = 0;
+                    if (g_keymap != 0 && g_altgr) c = ev_de_altgr[ev.code];
+                    if (c == 0) {
+                        const char *tbl = (g_keymap != 0) ? (g_shift ? ev_de_hi : ev_de_lo) : (g_shift ? ev_us_hi : ev_us_lo);
+                        c = tbl[ev.code];
+                    }
+                    if (c != 0) kbd_push((uint32_t)(uint8_t)c);
+                }
+            } else if (ev.type == EV_REL) {
+                if (ev.code == REL_X) {
+                    g_mouse_x += ev.value;
+                    if (g_mouse_x < 0) g_mouse_x = 0;
+                    if (g_mouse_x >= (int32_t)g_fb_w) g_mouse_x = (int32_t)g_fb_w - 1;
+                    g_mouse_moved = true;
+                } else if (ev.code == REL_Y) {
+                    g_mouse_y += ev.value;
+                    if (g_mouse_y < 0) g_mouse_y = 0;
+                    if (g_mouse_y >= (int32_t)g_fb_h) g_mouse_y = (int32_t)g_fb_h - 1;
+                    g_mouse_moved = true;
+                }
+            } else if (ev.type == EV_ABS && g_ev_is_abs[i]) {
+                if (ev.code == ABS_X && g_ev_abs_maxx[i] > g_ev_abs_minx[i]) {
+                    int nx = (int)((int64_t)(ev.value - g_ev_abs_minx[i]) * (int64_t)g_fb_w / (int64_t)(g_ev_abs_maxx[i] - g_ev_abs_minx[i]));
+                    if (g_ev_abs_valid_x[i]) {
+                        int dx = nx - g_ev_abs_x[i];
+                        if (dx > -120 && dx < 120) {
+                            g_mouse_x += dx;
+                            if (g_mouse_x < 0) g_mouse_x = 0;
+                            if (g_mouse_x >= (int32_t)g_fb_w) g_mouse_x = (int32_t)g_fb_w - 1;
+                            g_mouse_moved = true;
+                        }
+                    }
+                    g_ev_abs_x[i] = nx;
+                    g_ev_abs_valid_x[i] = true;
+                } else if (ev.code == ABS_Y && g_ev_abs_maxy[i] > g_ev_abs_miny[i]) {
+                    int ny = (int)((int64_t)(ev.value - g_ev_abs_miny[i]) * (int64_t)g_fb_h / (int64_t)(g_ev_abs_maxy[i] - g_ev_abs_miny[i]));
+                    if (g_ev_abs_valid_y[i]) {
+                        int dy = ny - g_ev_abs_y[i];
+                        if (dy > -120 && dy < 120) {
+                            g_mouse_y += dy;
+                            if (g_mouse_y < 0) g_mouse_y = 0;
+                            if (g_mouse_y >= (int32_t)g_fb_h) g_mouse_y = (int32_t)g_fb_h - 1;
+                            g_mouse_moved = true;
+                        }
+                    }
+                    g_ev_abs_y[i] = ny;
+                    g_ev_abs_valid_y[i] = true;
+                }
+            }
+        }
+    }
+}
+
+uint32_t hal_poll_key(void) {
+    poll_evdev();
+    if (g_kbd_tail == g_kbd_head) return 0;
+    uint32_t k = g_kbd_ring[g_kbd_tail];
+    g_kbd_tail = (g_kbd_tail + 1u) & (KBD_RING_SIZE - 1u);
+    return k;
+}
+void hal_cpu_idle(void) { usleep(8000); }
+uint32_t hal_mouse_x(void) { return (uint32_t)g_mouse_x; }
+uint32_t hal_mouse_y(void) { return (uint32_t)g_mouse_y; }
+uint32_t hal_click_x(void) { return (uint32_t)g_click_x; }
+uint32_t hal_click_y(void) { return (uint32_t)g_click_y; }
+uint32_t hal_mouse_buttons(void) { return g_mouse_buttons; }
+uint32_t hal_mouse_moved(void)   { bool m = g_mouse_moved; g_mouse_moved = false; return m ? 1u : 0u; }
+uint32_t hal_mouse_clicked(void) { bool c = g_mouse_clicked; g_mouse_clicked = false; return c ? 1u : 0u; }
+uint32_t hal_get_keymap(void) { return g_keymap; }
+void hal_set_keymap(uint32_t km) { g_keymap = km ? 1u : 0u; }
+
+/* ---- Scratch Memory & BloodFS v2 Persistence (/var/lib/bloodos/bloodfs.img) ---- */
+uint32_t hal_mem_read(uint32_t idx) { return (idx < sizeof(g_scratch_mem)) ? (uint32_t)g_scratch_mem[idx] : 0; }
+void hal_mem_write(uint32_t idx, uint32_t val) { if (idx < sizeof(g_scratch_mem)) g_scratch_mem[idx] = (uint8_t)(val & 0xFFu); }
+
+uint32_t hal_disk_present(void) { return 2u; } /* AHCI-backed ext4 */
+uint32_t hal_disk_model_len(void) { return g_disk_model_len; }
+uint32_t hal_disk_model_byte(uint32_t idx) { return (idx < g_disk_model_len) ? (uint32_t)(uint8_t)g_disk_model[idx] : 0; }
+uint32_t hal_disk_gb(void) { return g_disk_gb; }
+uint32_t hal_disk_saved_theme(void) { return g_saved_theme; }
+uint32_t hal_disk_saved_keymap(void) { return g_saved_keymap; }
+uint32_t hal_get_tz(void) { return g_tz_enc; }
+void hal_set_tz(uint32_t enc) { if (enc <= 26u) g_tz_enc = enc; }
+
+uint32_t hal_disk_peek_sector(uint32_t lba, uint32_t dst_off) {
+    if (dst_off > sizeof(g_scratch_mem) - 512u) return 0;
+    int fd = open("/dev/sda", O_RDONLY);
+    if (fd < 0) return 0;
+    if (lseek(fd, (off_t)lba * 512, SEEK_SET) < 0) { close(fd); return 0; }
+    ssize_t n = read(fd, &g_scratch_mem[dst_off], 512);
+    close(fd);
+    return (n == 512) ? 1u : 0u;
+}
+
+static uint8_t g_stage_meta[2048];
+static uint8_t g_stage_data[131072];
+
+uint32_t hal_disk_save(uint32_t theme_id) {
+    mkdir("/var/lib/bloodos", 0755);
+    FILE *f = fopen("/var/lib/bloodos/bloodfs.img.tmp", "wb");
+    if (!f) return 0;
+    uint8_t hdr[16] = { 'B','L','D','8', (uint8_t)(theme_id & 3u), (uint8_t)(g_keymap ? 1u : 0u),
+                        (uint8_t)(g_tz_enc <= 26u ? g_tz_enc : 13u), (uint8_t)g_brightness, 0 };
+    bool ok = (fwrite(hdr, 1, 16, f) == 16 &&
+               fwrite(&g_scratch_mem[1024], 1, 2048, f) == 2048 &&
+               fwrite(&g_scratch_mem[4096], 1, 131072, f) == 131072 &&
+               fflush(f) == 0 && fsync(fileno(f)) == 0);
+    if (fclose(f) != 0) ok = false;
+    if (!ok) { unlink("/var/lib/bloodos/bloodfs.img.tmp"); return 0; }
+    if (rename("/var/lib/bloodos/bloodfs.img.tmp", "/var/lib/bloodos/bloodfs.img") != 0) return 0;
+    return 1u;
+}
+
+uint32_t hal_disk_load(void) {
+    FILE *f = fopen("/var/lib/bloodos/bloodfs.img", "rb");
+    if (!f) return 0;
+    uint8_t hdr[16];
+    if (fread(hdr, 1, 16, f) != 16 || memcmp(hdr, "BLD8", 4) != 0) { fclose(f); return 0; }
+    if (fread(g_stage_meta, 1, 2048, f) != 2048 ||
+        fread(g_stage_data, 1, 131072, f) != 131072) { fclose(f); return 0; }
+    fclose(f);
+    memcpy(&g_scratch_mem[1024], g_stage_meta, 2048);
+    memcpy(&g_scratch_mem[4096], g_stage_data, 131072);
+    g_saved_theme  = hdr[4] & 3u;
+    g_saved_keymap = hdr[5] ? 1u : 0u;
+    g_keymap       = g_saved_keymap;
+    g_tz_enc       = (hdr[6] <= 26u) ? hdr[6] : 13u;
+    g_brightness   = (hdr[7] >= 20u && hdr[7] <= 100u) ? hdr[7] : 100u;
+    return 1u;
+}
+
+/* ---- System & Hardware Info ---- */
+uint32_t hal_cpu_brand_len(void) { return g_cpu_brand_len; }
+uint32_t hal_cpu_brand_byte(uint32_t idx) { return (idx < g_cpu_brand_len) ? (uint32_t)(uint8_t)g_cpu_brand[idx] : 0; }
+uint32_t hal_ram_usable_mb(void) { return g_ram_usable_mb; }
+uint32_t hal_ram_total_mb(void)  { return g_ram_total_mb; }
+uint32_t hal_memmap_count(void)  { return 1; }
+uint64_t hal_memmap_base(uint32_t i) { (void)i; return 0x00100000ULL; }
+uint64_t hal_memmap_len(uint32_t i)  { (void)i; return (uint64_t)g_ram_usable_mb * 1024ULL * 1024ULL; }
+uint32_t hal_memmap_type(uint32_t i) { (void)i; return 0; }
+
+uint32_t hal_pci_count(void) { return g_pci_count; }
+uint32_t hal_pci_vendor(uint32_t i)   { return (i < g_pci_count) ? g_pci_devs[i].ven : 0; }
+uint32_t hal_pci_device(uint32_t i)   { return (i < g_pci_count) ? g_pci_devs[i].dev : 0; }
+uint32_t hal_pci_class(uint32_t i)    { return (i < g_pci_count) ? g_pci_devs[i].cls : 0; }
+uint32_t hal_pci_subclass(uint32_t i) { return (i < g_pci_count) ? g_pci_devs[i].sub : 0; }
+uint32_t hal_pci_bdf(uint32_t i) {
+    if (i >= g_pci_count) return 0;
+    return ((uint32_t)g_pci_devs[i].bus << 8) | ((uint32_t)g_pci_devs[i].slot << 3) | (uint32_t)g_pci_devs[i].func;
+}
+
+uint32_t hal_cpu_temp_c(void) {
+    for (int i = 0; i < 6; i++) {
+        char path[64];
+        snprintf(path, sizeof(path), "/sys/class/hwmon/hwmon%d/temp1_input", i);
+        FILE *f = fopen(path, "r");
+        if (f) {
+            long mv = 0;
+            if (fscanf(f, "%ld", &mv) == 1 && mv >= 10000 && mv <= 120000) {
+                fclose(f);
+                return (uint32_t)(mv / 1000);
+            }
+            fclose(f);
+        }
+    }
+    return 0;
+}
+
+/* ---- Wi-Fi & Live HTTPS Networking ---- */
+uint32_t hal_net_is_wifi(void)  { return 1u; }
+uint32_t hal_net_present(void)  { return 1u; }
+uint32_t hal_net_last_err(void) { return g_net_err; }
+uint32_t hal_net_ip(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return 0;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    strncpy(ifr.ifr_name, "wlan0", IFNAMSIZ - 1);
+    uint32_t ip = 0;
+    if (ioctl(fd, SIOCGIFADDR, &ifr) == 0) {
+        struct sockaddr_in *sin = (struct sockaddr_in *)&ifr.ifr_addr;
+        ip = ntohl(sin->sin_addr.s_addr);
+    }
+    close(fd);
+    return ip;
+}
+uint32_t hal_net_dhcp(void)     { return hal_net_ip() != 0 ? 1u : 0u; }
+uint32_t hal_net_gw(void)       { return 0; }
+uint32_t hal_net_link_up(void) { return hal_net_ip() != 0 ? 1u : 0u; }
+uint32_t hal_net_mac_byte(uint32_t idx) {
+    if (idx >= 6) return 0;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return 0;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    strncpy(ifr.ifr_name, "wlan0", IFNAMSIZ - 1);
+    uint32_t b = 0;
+    if (ioctl(fd, SIOCGIFHWADDR, &ifr) == 0) b = (uint8_t)ifr.ifr_hwaddr.sa_data[idx];
+    close(fd);
+    return b;
+}
+
+uint32_t hal_net_http_get(uint32_t url_off, uint32_t url_len, uint32_t dst_off, uint32_t dst_cap) {
+    if (url_off > sizeof(g_scratch_mem) || url_len > sizeof(g_scratch_mem) - url_off ||
+        dst_off > sizeof(g_scratch_mem) || dst_cap > sizeof(g_scratch_mem) - dst_off ||
+        url_len < 8u || url_len > 120u || dst_cap == 0) {
+        g_net_err = 7; return 0xFFFFFFFFu;
+    }
+    if (hal_net_ip() == 0) { g_net_err = 2; return 0xFFFFFFFFu; }
+
+    char url[128];
+    for (uint32_t i = 0; i < url_len; i++) {
+        uint8_t c = g_scratch_mem[url_off + i];
+        if (c < 33 || c > 126 || c == '\'' || c == '"' || c == ';' || c == '|' || c == '&' || c == '$' || c == '`') {
+            g_net_err = 7; return 0xFFFFFFFFu;
+        }
+        url[i] = (char)c;
+    }
+    url[url_len] = '\0';
+    if (strncasecmp(url, "http://", 7) != 0 && strncasecmp(url, "https://", 8) != 0) {
+        g_net_err = 7; return 0xFFFFFFFFu;
+    }
+
+    int pipefd[2];
+    if (pipe(pipefd) != 0) { g_net_err = 6; return 0xFFFFFFFFu; }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]); close(pipefd[1]);
+        g_net_err = 6; return 0xFFFFFFFFu;
+    }
+    if (pid == 0) {
+        close(pipefd[0]);
+        dup2(pipefd[1], STDOUT_FILENO);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) { dup2(devnull, STDERR_FILENO); close(devnull); }
+        close(pipefd[1]);
+        execlp("curl", "curl", "-sSL", "--max-time", "6",
+               "--proto", "=http,https", "--proto-redir", "=http,https",
+               "-A", "BloodWeb/1.1", "--", url, (char *)NULL);
+        execlp("wget", "wget", "-q", "-T", "6", "-O", "-", "--", url, (char *)NULL);
+        _exit(127);
+    }
+    close(pipefd[1]);
+    uint32_t got = 0;
+    while (got < dst_cap) {
+        ssize_t n = read(pipefd[0], &g_scratch_mem[dst_off + got], dst_cap - got);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        got += (uint32_t)n;
+    }
+    close(pipefd[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (got == 0) { g_net_err = 6; return 0xFFFFFFFFu; }
+    g_net_err = 0;
+    return got;
+}
+
+/* ---- Linux Init ---- */
+static void linux_sysinfo_init(void) {
+    FILE *f = fopen("/proc/cpuinfo", "r");
+    if (f) {
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            if (strncmp(line, "model name", 10) == 0) {
+                char *c = strchr(line, ':');
+                if (c) {
+                    c++;
+                    while (*c == ' ') c++;
+                    size_t l = strlen(c);
+                    while (l > 0 && (c[l - 1] == '\n' || c[l - 1] == ' ')) l--;
+                    if (l > 48) l = 48;
+                    memcpy(g_cpu_brand, c, l);
+                    g_cpu_brand[l] = '\0';
+                    g_cpu_brand_len = (uint32_t)l;
+                    break;
+                }
+            }
+        }
+        fclose(f);
+    }
+    f = fopen("/proc/meminfo", "r");
+    if (f) {
+        char line[128];
+        while (fgets(line, sizeof(line), f)) {
+            unsigned long kb = 0;
+            if (sscanf(line, "MemTotal: %lu kB", &kb) == 1) {
+                g_ram_usable_mb = (uint32_t)(kb / 1024ul);
+                g_ram_total_mb  = g_ram_usable_mb;
+                break;
+            }
+        }
+        fclose(f);
+    }
+    DIR *d = opendir("/sys/bus/pci/devices");
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL && g_pci_count < 64) {
+            unsigned int dom, bus, slot, func;
+            if (sscanf(de->d_name, "%x:%x:%x.%x", &dom, &bus, &slot, &func) != 4) continue;
+            char p[128];
+            unsigned int ven = 0, dev = 0, cls = 0;
+            snprintf(p, sizeof(p), "/sys/bus/pci/devices/%s/vendor", de->d_name);
+            FILE *fv = fopen(p, "r"); if (fv) { (void)fscanf(fv, "%x", &ven); fclose(fv); }
+            snprintf(p, sizeof(p), "/sys/bus/pci/devices/%s/device", de->d_name);
+            FILE *fd = fopen(p, "r"); if (fd) { (void)fscanf(fd, "%x", &dev); fclose(fd); }
+            snprintf(p, sizeof(p), "/sys/bus/pci/devices/%s/class", de->d_name);
+            FILE *fc = fopen(p, "r"); if (fc) { (void)fscanf(fc, "%x", &cls); fclose(fc); }
+            g_pci_devs[g_pci_count++] = (struct PciDev){
+                (uint8_t)bus, (uint8_t)slot, (uint8_t)func,
+                (uint8_t)((cls >> 16) & 0xFFu), (uint8_t)((cls >> 8) & 0xFFu),
+                (uint16_t)ven, (uint16_t)dev
+            };
+        }
+        closedir(d);
+    }
+}
+
+static void linux_evdev_init(void) {
+    for (int i = 0; i < 20 && g_ev_cnt < MAX_EV_FDS; i++) {
+        char path[64];
+        snprintf(path, sizeof(path), "/dev/input/event%d", i);
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+        (void)ioctl(fd, EVIOCGRAB, 1); /* Exclusive grab: prevents fbcon echo & TTY SIGINT */
+        struct input_absinfo ax, ay;
+        g_ev_is_abs[g_ev_cnt] = false;
+        g_ev_abs_valid_x[g_ev_cnt] = false;
+        g_ev_abs_valid_y[g_ev_cnt] = false;
+        if (ioctl(fd, EVIOCGABS(ABS_X), &ax) == 0 && ioctl(fd, EVIOCGABS(ABS_Y), &ay) == 0 &&
+            ax.maximum > ax.minimum && ay.maximum > ay.minimum) {
+            g_ev_is_abs[g_ev_cnt] = true;
+            g_ev_abs_minx[g_ev_cnt] = ax.minimum;
+            g_ev_abs_miny[g_ev_cnt] = ay.minimum;
+            g_ev_abs_maxx[g_ev_cnt] = ax.maximum;
+            g_ev_abs_maxy[g_ev_cnt] = ay.maximum;
+        }
+        g_ev_fds[g_ev_cnt++] = fd;
+    }
+}
+
+int main(void) {
+    signal(SIGINT,  SIG_IGN);
+    signal(SIGQUIT, SIG_IGN);
+    signal(SIGTSTP, SIG_IGN);
+    signal(SIGPIPE, SIG_IGN);
+    atexit(linux_restore_tty);
+
+    int fbfd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
+    if (fbfd < 0) { perror("open /dev/fb0"); return 1; }
+    struct fb_var_screeninfo vinfo;
+    struct fb_fix_screeninfo finfo;
+    if (ioctl(fbfd, FBIOGET_VSCREENINFO, &vinfo) < 0 || ioctl(fbfd, FBIOGET_FSCREENINFO, &finfo) < 0) {
+        perror("fb ioctl"); close(fbfd); return 1;
+    }
+    size_t fb_size = (size_t)finfo.line_length * (size_t)vinfo.yres;
+    if (vinfo.bits_per_pixel != 32 || vinfo.xres == 0 || vinfo.yres == 0 ||
+        finfo.line_length < vinfo.xres * 4u || (finfo.line_length & 3u) != 0 ||
+        fb_size > (size_t)finfo.smem_len || (uint64_t)vinfo.xres * vinfo.yres > MAX_BB_PIXELS) {
+        fprintf(stderr, "Unsupported fb: %ux%u %ubpp\n", vinfo.xres, vinfo.yres, vinfo.bits_per_pixel);
+        close(fbfd); return 1;
+    }
+    g_fb_w = vinfo.xres;
+    g_fb_h = vinfo.yres;
+    g_fb_stride = finfo.line_length / 4u;
+    g_r_shift = vinfo.red.offset;
+    g_g_shift = vinfo.green.offset;
+    g_b_shift = vinfo.blue.offset;
+    g_native_rgb = (g_r_shift == 16 && g_g_shift == 8 && g_b_shift == 0);
+    g_mouse_x = (int32_t)(g_fb_w / 2);
+    g_mouse_y = (int32_t)(g_fb_h / 2);
+
+    g_fb_vram = (uint32_t *)mmap(NULL, fb_size, PROT_READ | PROT_WRITE, MAP_SHARED, fbfd, 0);
+    if (g_fb_vram == MAP_FAILED) { perror("mmap fb0"); close(fbfd); return 1; }
+
+    /* Switch active VT to KD_GRAPHICS + raw no-echo so fbcon never draws over BloodOS */
+    g_tty_fd = open("/dev/tty1", O_RDWR | O_CLOEXEC);
+    if (g_tty_fd < 0) g_tty_fd = open("/dev/tty0", O_RDWR | O_CLOEXEC);
+    if (g_tty_fd >= 0) {
+        if (tcgetattr(g_tty_fd, &g_orig_term) == 0) {
+            g_have_term = true;
+            struct termios raw = g_orig_term;
+            raw.c_lflag &= ~(tcflag_t)(ECHO | ICANON | ISIG);
+            (void)tcsetattr(g_tty_fd, TCSANOW, &raw);
+        }
+        const char *hide_cur = "\033[?25l";
+        (void)write(g_tty_fd, hide_cur, 6);
+        (void)ioctl(g_tty_fd, KDSETMODE, KD_GRAPHICS);
+    }
+
+    linux_sysinfo_init();
+    linux_evdev_init();
+    (void)blood_kmain();
+    return 0;
+}
