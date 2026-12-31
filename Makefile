@@ -8,7 +8,7 @@ ISO_ROOT := $(BUILD)/iso_root
 KERNEL_ELF := $(BUILD)/bloodos.elf
 ISO := $(BUILD)/bloodos.iso
 
-CFLAGS := -std=gnu11 -march=x86-64 -ffreestanding -fno-stack-protector -fno-stack-check \
+CFLAGS := -std=gnu11 -march=x86-64 -ffreestanding -fno-strict-aliasing -fno-stack-protector -fno-stack-check \
           -fno-lto -fno-PIC -mno-80387 -mno-mmx -mno-sse -mno-sse2 \
           -mno-red-zone -mcmodel=kernel -O2 -Wall -Wextra
 
