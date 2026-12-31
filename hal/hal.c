@@ -757,6 +757,8 @@ static const char scancode_de_altgr[128] = {
     [0x10] = '@', [0x1B] = '~', [0x56] = '|'
 };
 
+static bool g_ctrl = false;
+
 uint32_t hal_get_keymap(void) { return g_keymap; }
 void hal_set_keymap(uint32_t km) { g_keymap = (km != 0) ? 1u : 0u; }
 
@@ -781,17 +783,27 @@ uint32_t hal_poll_key(void) {
             g_e0 = false;
             if (sc == 0x38) { g_altgr = true; continue; }
             if (sc == 0xB8) { g_altgr = false; continue; }
+            if (sc == 0x1D) { g_ctrl = true; continue; }
+            if (sc == 0x9D) { g_ctrl = false; continue; }
             if (sc & 0x80) continue;
-            if (sc == 0x48) return 128;
-            if (sc == 0x50) return 129;
-            if (sc == 0x4B) return 130;
-            if (sc == 0x4D) return 131;
+            if (sc == 0x48) return 128; /* Up */
+            if (sc == 0x50) return 129; /* Down */
+            if (sc == 0x4B) return 130; /* Left */
+            if (sc == 0x4D) return 131; /* Right */
             continue;
         }
         if (sc == 0x2A || sc == 0x36) { g_shift = true; continue; }
         if (sc == 0xAA || sc == 0xB6) { g_shift = false; continue; }
+        if (sc == 0x1D) { g_ctrl = true; continue; }
+        if (sc == 0x9D) { g_ctrl = false; continue; }
         if (sc & 0x80) continue;
-        if (sc >= 0x3B && sc <= 0x44) return 132u + (sc - 0x3Bu); /* F1..F10 */
+        if (sc >= 0x3B && sc <= 0x44) return 132u + (sc - 0x3Bu); /* F1..F10 (132..141) */
+        if (g_ctrl) {
+            if (sc == 0x1F) return 142; /* Ctrl+S */
+            if (sc == 0x26) return 143; /* Ctrl+L */
+            if (sc == 0x2E) return 144; /* Ctrl+C */
+            continue;
+        }
         char c = 0;
         if (g_keymap != 0 && g_altgr) {
             c = scancode_de_altgr[sc & 0x7Fu];
@@ -880,14 +892,36 @@ void hal_mem_write(uint32_t idx, uint32_t val) { if (idx < sizeof(g_scratch_mem)
 #define ATA_BASE 0x1F0u
 #define ATA_CTRL 0x3F6u
 #define BLOODFS_LBA_START 1024u /* 512 KB offset: clear of Limine (0..128 KB) & sda1 (LBA 2048 = 1 MB) */
-#define BLOODFS_MAGIC 0x424C4436u /* "BLD6" */
+#define BLOODFS_MAGIC_V6 0x424C4436u /* "BLD6" (v0.7.0 backward-compat) */
+#define BLOODFS_MAGIC_V7 0x424C4437u /* "BLD7" (v0.8.0: +tz_offset) */
 
 static uint32_t g_disk_mode = 0; /* 0 = RAM-only, 1 = ATA PIO, 2 = Native AHCI SATA */
+static char     g_disk_model[41];
+static uint32_t g_disk_model_len = 0;
+static uint32_t g_disk_gb = 0;
 static uint64_t g_hhdm_offset = 0;
 static uint64_t g_kern_virt = 0;
 static uint64_t g_kern_phys = 0;
 static uint32_t g_saved_theme = 0;
 static uint32_t g_saved_keymap = 1;
+static uint32_t g_tz_enc = 13; /* encoded UTC offset = tz + 12 (13 => UTC+1 CET, range 0..26 => -12..+14) */
+
+static void parse_ata_identify_info(const uint8_t *id_bytes, uint64_t total_sectors) {
+    /* ATA IDENTIFY words 27..46 (bytes 54..93): 40-char ASCII model string, byte-swapped per word */
+    for (uint32_t w = 0; w < 20; w++) {
+        uint8_t hi = id_bytes[54 + w * 2 + 1];
+        uint8_t lo = id_bytes[54 + w * 2];
+        g_disk_model[w * 2]     = (hi >= 32 && hi <= 126) ? (char)hi : ' ';
+        g_disk_model[w * 2 + 1] = (lo >= 32 && lo <= 126) ? (char)lo : ' ';
+    }
+    g_disk_model[40] = '\0';
+    uint32_t end = 40;
+    while (end > 0 && g_disk_model[end - 1] == ' ') end--;
+    g_disk_model[end] = '\0';
+    g_disk_model_len = end;
+    /* Overflow-safe GB conversion: (sectors * 512) / 1e9 == (sectors / 15625) * 8 / 1000 */
+    g_disk_gb = (uint32_t)(((total_sectors / 15625ULL) * 8ULL) / 1000ULL);
+}
 
 static inline uint64_t virt_to_phys(const void *ptr) {
     return ((uint64_t)(uintptr_t)ptr - g_kern_virt) + g_kern_phys;
@@ -1202,11 +1236,15 @@ static bool ahci_init(void) {
             if (lba28 < 1092u && lba48 < 1092u) {
                 ahci_stop_port(p); g_ahci_port = NULL; continue;
             }
+            uint64_t total_sec = (lba48 > (uint64_t)lba28) ? lba48 : (uint64_t)lba28;
+            uint8_t id_copy[512];
+            memcpy(id_copy, g_ahci_dma, 512);
             uint8_t mbr[512];
             if (!ahci_read_sector(0, mbr) || !mbr_lba_gap_safe(mbr)) {
                 ahci_stop_port(p); g_ahci_port = NULL; continue;
             }
 
+            parse_ata_identify_info(id_copy, total_sec);
             g_disk_mode = 2; /* Native AHCI SATA online! */
             return true;
         }
@@ -1307,6 +1345,12 @@ static void ata_init(void) {
     if (lba28 < 1092u) return;
     uint8_t mbr[512];
     if (!ata_read_sector_raw(0, mbr) || !mbr_lba_gap_safe(mbr)) return;
+    uint8_t id_bytes[512];
+    for (int i = 0; i < 256; i++) {
+        id_bytes[i * 2]     = (uint8_t)(id[i] & 0xFFu);
+        id_bytes[i * 2 + 1] = (uint8_t)(id[i] >> 8);
+    }
+    parse_ata_identify_info(id_bytes, (uint64_t)lba28);
     g_disk_mode = 1;
 }
 
@@ -1335,10 +1379,20 @@ static bool disk_flush(void) {
     return false;
 }
 
-static uint32_t bloodfs_checksum(const uint8_t *meta, const uint8_t *data, uint8_t theme_id, uint8_t keymap) {
+static uint32_t bloodfs_checksum_v6(const uint8_t *meta, const uint8_t *data, uint8_t theme_id, uint8_t keymap) {
     uint32_t h = 2166136261u;
     h ^= theme_id; h *= 16777619u;
     h ^= keymap;   h *= 16777619u;
+    for (uint32_t i = 0; i < 1024; i++) { h ^= meta[i]; h *= 16777619u; }
+    for (uint32_t i = 0; i < 32768; i++) { h ^= data[i]; h *= 16777619u; }
+    return h;
+}
+
+static uint32_t bloodfs_checksum_v7(const uint8_t *meta, const uint8_t *data, uint8_t theme_id, uint8_t keymap, uint8_t tz_enc) {
+    uint32_t h = 2166136261u;
+    h ^= theme_id; h *= 16777619u;
+    h ^= keymap;   h *= 16777619u;
+    h ^= tz_enc;   h *= 16777619u;
     for (uint32_t i = 0; i < 1024; i++) { h ^= meta[i]; h *= 16777619u; }
     for (uint32_t i = 0; i < 32768; i++) { h ^= data[i]; h *= 16777619u; }
     return h;
@@ -1353,8 +1407,13 @@ static inline uint32_t get_le32(const uint8_t *p) {
 }
 
 uint32_t hal_disk_present(void) { return g_disk_mode; } /* 0=RAM, 1=ATA, 2=AHCI */
+uint32_t hal_disk_model_len(void) { return g_disk_model_len; }
+uint32_t hal_disk_model_byte(uint32_t idx) { return (idx < g_disk_model_len) ? (uint32_t)(uint8_t)g_disk_model[idx] : 0; }
+uint32_t hal_disk_gb(void) { return g_disk_gb; }
 uint32_t hal_disk_saved_theme(void)  { return g_saved_theme; }
 uint32_t hal_disk_saved_keymap(void) { return g_saved_keymap; }
+uint32_t hal_get_tz(void) { return g_tz_enc; }
+void     hal_set_tz(uint32_t enc) { if (enc <= 26u) g_tz_enc = enc; }
 
 uint32_t hal_disk_save(uint32_t theme_id) {
     if (g_disk_mode == 0) return 0;
@@ -1368,10 +1427,12 @@ uint32_t hal_disk_save(uint32_t theme_id) {
     memset(hdr, 0, sizeof(hdr));
     uint8_t tid = (uint8_t)(theme_id & 3u);
     uint8_t km  = (uint8_t)(g_keymap ? 1u : 0u);
-    put_le32(hdr, BLOODFS_MAGIC);
-    put_le32(hdr + 4, bloodfs_checksum(&g_scratch_mem[1024], &g_scratch_mem[4096], tid, km));
-    hdr[8] = tid;
-    hdr[9] = km;
+    uint8_t tz  = (uint8_t)(g_tz_enc <= 26u ? g_tz_enc : 13u);
+    put_le32(hdr, BLOODFS_MAGIC_V7);
+    put_le32(hdr + 4, bloodfs_checksum_v7(&g_scratch_mem[1024], &g_scratch_mem[4096], tid, km, tz));
+    hdr[8]  = tid;
+    hdr[9]  = km;
+    hdr[10] = tz;
     if (!disk_write_sector(BLOODFS_LBA_START, hdr)) return 0;
     return disk_flush() ? 1u : 0u;
 }
@@ -1383,22 +1444,29 @@ uint32_t hal_disk_load(void) {
     if (g_disk_mode == 0) return 0;
     uint8_t hdr[512];
     if (!disk_read_sector(BLOODFS_LBA_START, hdr)) return 0;
-    if (get_le32(hdr) != BLOODFS_MAGIC) return 0;
+    uint32_t magic = get_le32(hdr);
+    if (magic != BLOODFS_MAGIC_V7 && magic != BLOODFS_MAGIC_V6) return 0;
     uint32_t saved_csum = get_le32(hdr + 4);
     uint8_t tid = hdr[8] & 3u;
     uint8_t km  = hdr[9] ? 1u : 0u;
+    if (magic == BLOODFS_MAGIC_V7 && hdr[10] > 26u) return 0;
+    uint8_t tz  = (magic == BLOODFS_MAGIC_V7) ? hdr[10] : 13u;
     for (uint32_t s = 0; s < 2; s++) {
         if (!disk_read_sector(BLOODFS_LBA_START + 1u + s, &g_stage_meta[s * 512])) return 0;
     }
     for (uint32_t s = 0; s < 64; s++) {
         if (!disk_read_sector(BLOODFS_LBA_START + 3u + s, &g_stage_data[s * 512])) return 0;
     }
-    if (bloodfs_checksum(g_stage_meta, g_stage_data, tid, km) != saved_csum) return 0;
+    uint32_t calc_csum = (magic == BLOODFS_MAGIC_V7)
+        ? bloodfs_checksum_v7(g_stage_meta, g_stage_data, tid, km, tz)
+        : bloodfs_checksum_v6(g_stage_meta, g_stage_data, tid, km);
+    if (calc_csum != saved_csum) return 0;
     memcpy(&g_scratch_mem[1024], g_stage_meta, 1024);
     memcpy(&g_scratch_mem[4096], g_stage_data, 32768);
     g_saved_theme  = tid;
     g_saved_keymap = km;
     g_keymap       = km;
+    g_tz_enc       = tz;
     return 1;
 }
 
@@ -1678,7 +1746,7 @@ void _start(void) {
     delay_ms_pit2(5);
     g_irq0_alive = (g_ticks_ms != t0);
 
-    serial_puts("[BloodOS] v0.7.0 IRQ0/1/12 + DE/US + Native AHCI/ATA HAL ready -> blood_kmain\n");
+    serial_puts("[BloodOS] v0.8.0 IRQ0/1/12 + Ctrl + AHCI/ATA + TZ HAL ready -> blood_kmain\n");
     (void)blood_kmain();
     hal_halt();
 }

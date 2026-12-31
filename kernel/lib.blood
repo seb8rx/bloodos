@@ -56,10 +56,15 @@ pub extern service Hal {
     fn get_keymap() -> u32 = "hal_get_keymap"
     fn set_keymap(km: u32) -> () = "hal_set_keymap"
     fn disk_present() -> u32 = "hal_disk_present"
+    fn disk_model_len() -> u32 = "hal_disk_model_len"
+    fn disk_model_byte(idx: u32) -> u32 = "hal_disk_model_byte"
+    fn disk_gb() -> u32 = "hal_disk_gb"
     fn disk_save(theme_id: u32) -> u32 = "hal_disk_save"
     fn disk_load() -> u32 = "hal_disk_load"
     fn disk_saved_theme() -> u32 = "hal_disk_saved_theme"
     fn disk_saved_keymap() -> u32 = "hal_disk_saved_keymap"
+    fn get_tz() -> u32 = "hal_get_tz"
+    fn set_tz(enc: u32) -> () = "hal_set_tz"
     fn rdtsc() -> u64 = "hal_rdtsc"
     fn cpu_pause() -> () = "hal_cpu_pause"
     fn cpu_idle() -> () = "hal_cpu_idle"
@@ -68,33 +73,49 @@ pub extern service Hal {
 }
 
 // Key codes from HAL
-const KEY_UP: u32    = 128
-const KEY_DOWN: u32  = 129
-const KEY_LEFT: u32  = 130
-const KEY_RIGHT: u32 = 131
-const KEY_F1: u32    = 132
-const KEY_F2: u32    = 133
-const KEY_F3: u32    = 134
-const KEY_F4: u32    = 135
-const KEY_F5: u32    = 136
-const KEY_F6: u32    = 137
-const KEY_F7: u32    = 138
+const KEY_UP: u32     = 128
+const KEY_DOWN: u32   = 129
+const KEY_LEFT: u32   = 130
+const KEY_RIGHT: u32  = 131
+const KEY_F1: u32     = 132
+const KEY_F2: u32     = 133
+const KEY_F3: u32     = 134
+const KEY_F4: u32     = 135
+const KEY_F5: u32     = 136
+const KEY_F6: u32     = 137
+const KEY_F7: u32     = 138
+const KEY_F8: u32     = 139
+const KEY_CTRL_S: u32 = 142
+const KEY_CTRL_L: u32 = 143
+const KEY_CTRL_C: u32 = 144
 
-// 64 KB Static Kernel Memory Layout (zero heap):
-// [0..63]        Current shell command buffer (max 64 chars)
-// [64..127]      Previous shell command buffer (history)
-// [256..287]     Telemetry sparkline ring (32 bytes)
-// [1024..2047]   BloodFS Inode Table: 16 files x 64 bytes
-//                  +0: used (0/1), +1: name_len (0..24), +2..+3: size (lo, hi), +8..+31: name[24]
-// [4096..36863]  BloodFS Data Blocks: 16 files x 2048 bytes each (32 KB)
-const CMD_BUF: u32      = 0
-const CMD_HIST: u32     = 64
-const CMD_MAX: u32      = 48
-const TELEM_BASE: u32   = 256
-const FS_META_BASE: u32 = 1024
-const FS_DATA_BASE: u32 = 4096
-const FS_MAX_FILES: u32 = 16
-const FS_FILE_CAP: u32  = 2048
+// 64 KB Static Kernel Memory Layout (zero heap, disk-compatible):
+// [0..63]        Current shell command buffer (max 48 chars)
+// [64..575]      Shell command history ring (8 slots x 64 bytes: +0 len, +1..+48 chars)
+// [640..671]     Telemetry sparkline ring (32 bytes)
+// [704..767]     BloodWeb current URL buffer (max 56 chars)
+// [768..1023]    BloodWeb URL history (4 slots x 64 bytes: +0 len, +1..+56 chars)
+// [1024..2047]   BloodFS Inode Table: 16 files x 64 bytes (persisted on disk)
+// [2048..3071]   BloodWeb clickable links (16 links x 64 bytes: x,y,w,h,len,url)
+// [4096..36863]  BloodFS Data Blocks: 16 files x 2048 bytes (32 KB, persisted on disk)
+// [36864..40959] BloodWeb HTML page source buffer (4096 bytes)
+const CMD_BUF: u32        = 0
+const HIST_BASE: u32      = 64
+const HIST_SLOTS: u32     = 8
+const CMD_MAX: u32        = 48
+const TELEM_BASE: u32     = 640
+const WEB_URL_BUF: u32    = 704
+const WEB_URL_MAX: u32    = 56
+const WEB_HIST_BASE: u32  = 768
+const WEB_HIST_MAX: u32   = 4
+const FS_META_BASE: u32   = 1024
+const WEB_LINKS_BASE: u32 = 2048
+const WEB_LINKS_MAX: u32  = 16
+const FS_DATA_BASE: u32   = 4096
+const FS_MAX_FILES: u32   = 16
+const FS_FILE_CAP: u32    = 2048
+const WEB_PAGE_BUF: u32   = 36864
+const WEB_PAGE_CAP: u32   = 4096
 
 const CALC_LIMIT: i64   = 999999999999
 
@@ -134,7 +155,9 @@ struct TermState {
     max_cols: u32
     max_rows: u32
     cmd_len: u32
-    hist_len: u32
+    hist_count: u32
+    hist_write: u32
+    hist_nav: u32
 }
 
 struct CalcState {
@@ -146,7 +169,7 @@ struct CalcState {
 }
 
 struct OsState {
-    ws: u32            // 0=DEV, 1=FILES, 2=HW, 3=TOOLS
+    ws: u32            // 0=DEV, 1=FILES, 2=HW, 3=TOOLS, 4=WEB
     focus: u32         // 0=left pane, 1=right pane
     layout_full: u32
     theme_id: u32
@@ -154,6 +177,8 @@ struct OsState {
     launcher_sel: u32
     locked: u32
     active_file: u32   // 0..15 selected file in BloodFS
+    ed_cursor: u32     // byte offset 0..fs_size(active_file)
+    ed_scroll: u32     // top visible line in editor
     next_file_num: u32
     sw_running: u32
     sw_secs: u32
@@ -161,6 +186,12 @@ struct OsState {
     last_tick_sec: u64
     telem_head: u32
     disk_msg: u32      // 0=none, 1=saved, 2=no disk
+    web_url_len: u32
+    web_url_focus: u32
+    web_hist_len: u32
+    web_hist_idx: u32
+    web_link_cnt: u32
+    web_page_len: u32
 }
 
 fn get_theme(id: u32) -> Theme {
@@ -205,6 +236,23 @@ fn disk_mode_short(m: u32) -> str {
 
 fn disk_mode_long(m: u32) -> str {
     if m == 2 { "AHCI SATA DMA" } else if m == 1 { "ATA PIO" } else { "RAM-only" }
+}
+
+fn local_hour() -> u32 needs { Hal } {
+    (Hal.rtc_hour() + 12 + Hal.get_tz()) % 24
+}
+
+fn draw_tz_label(x: u32, y: u32, fg: u32) -> u32 needs { Hal } {
+    let enc: u32 = Hal.get_tz()
+    draw_text_trans(x, y, "UTC", fg, 1)
+    let cx: u32 = x + 24
+    if enc >= 12 {
+        Hal.draw_char_trans(cx, y, 43, fg, 1) // '+'
+        draw_u64_trans(cx + 8, y, (enc - 12).to_u64(), fg, 1)
+    } else {
+        Hal.draw_char_trans(cx, y, 45, fg, 1) // '-'
+        draw_u64_trans(cx + 8, y, (12 - enc).to_u64(), fg, 1)
+    }
 }
 
 // ---- Low-level Drawing & Formatting Helpers ----
@@ -431,10 +479,11 @@ fn fs_first_used() -> u32 needs { Hal } {
 
 fn fs_init_seed() needs { Hal } {
     for i in 0..FS_MAX_FILES { Hal.mem_write(FS_META_BASE + i * 64, 0) }
-    let _ = fs_create_str("README.md", "# BloodOS v0.7.0\n\nBare-metal x86_64 OS written in Blood.\nNative AHCI SATA DMA persistence!\n\nWorkspaces:\n- F1 DEV:   Terminal + System Monitor\n- F2 FILE:  File Manager + Text Editor\n- F3 HW:    PCI Devices + Memory Map\n- F4 TOOL:  Calculator + Clock\n\nTry 'ls', 'cp', 'mv', 'write', 'hexdump', 'save'!")
-    let _ = fs_create_str("notes.txt", "BloodOS Daily Notes\n-------------------\n- Real x86_64 IDT loaded\n- Native AHCI SATA DMA driver online\n- Limine physical memmap active\n- Real PCI bus scanner online\n- BloodFS + Theme + Keymap persist on disk")
+    let _ = fs_create_str("README.md", "# BloodOS v0.8.0\n\nBare-metal x86_64 OS written in Blood.\nNative AHCI SATA DMA + BloodWeb HTML Browser!\n\nWorkspaces (F1-F5):\n- F1 DEV:   Terminal + System Monitor\n- F2 FILE:  File Manager + Cursor Editor (Ctrl+S)\n- F3 HW:    PCI Hardware DB + Memory Map\n- F4 TOOL:  Calculator + Clock/Timezone\n- F5 WEB:   BloodWeb HTML Browser\n\nTry: ls, wc, grep, stat, tz +1, open blood://home")
+    let _ = fs_create_str("index.html", "<h1>Welcome to BloodFS Web!</h1>\n<p>This page is stored on your <b>500 GB SATA HDD</b> inside BloodFS and rendered live by the <b>BloodWeb</b> engine written 100% in Blood.</p>\n<hr>\n<h2>Try Editing Me!</h2>\n<li>Press <code>F2</code> to open the Cursor Text Editor</li>\n<li>Edit <code>index.html</code> and press <code>Ctrl+S</code></li>\n<li>Press <code>F5</code> to see your changes live!</li>\n<hr>\n<p>Links: <a href=\"blood://home\">BloodWeb Home</a> | <a href=\"blood://sys\">Hardware Report</a> | <a href=\"blood://files\">Browse Files</a></p>")
+    let _ = fs_create_str("notes.txt", "BloodOS v0.8.0 Notes\n--------------------\n- Cursor editor: arrows + insert + scroll + Ctrl+S\n- Shell: grep, wc, head, tail, stat, tz, open\n- 8-slot command history (Up/Down)\n- BloodWeb HTML browser on F5 (5 WEB)\n- Persistent BloodFS + Theme + Keymap + TZ")
     let _ = fs_create_str("hello.blood", "namespace hello\n\npub fn main() {\n    // Bare-metal Blood!\n    let x: u32 = 42\n}")
-    let _ = fs_create_str("sys.conf", "hostname=bloodlaptop\ntheme=obsidian\nlayout=tiled\narch=x86_64\ndisk=ahci\nheap=0")
+    let _ = fs_create_str("sys.conf", "hostname=bloodlaptop\ntheme=obsidian\nlayout=tiled\narch=x86_64\ndisk=ahci\ntz=UTC+1\nheap=0")
 }
 
 // ---- Boot Splash ----
@@ -453,7 +502,7 @@ fn draw_boot_splash(w: u32, h: u32, th: Theme) needs { Hal } {
     let tx: u32 = if cx > 84 { cx - 84 } else { 16 }
     draw_text_trans(tx, by + 98, "BloodOS", th.text_main, 3)
     let sx: u32 = if cx > 120 { cx - 120 } else { 16 }
-    draw_text_trans(sx, by + 150, "v0.7.0  |  Bare-Metal Blood OS", th.text_dim, 1)
+    draw_text_trans(sx, by + 150, "v0.8.0  |  Bare-Metal Blood OS", th.text_dim, 1)
 
     let bar_w: u32 = 260
     let bar_x: u32 = if cx > 130 { cx - 130 } else { 16 }
@@ -488,7 +537,7 @@ fn get_pane(w: u32, h: u32, ws: u32, side: u32, layout_full: u32) -> Pane {
     let bot_gap: u32 = 14
     let usable_w: u32 = if w > gap * 2 + 200 { w - gap * 2 } else { 200 }
     let usable_h: u32 = if h > top_y + bot_gap + 140 { h - top_y - bot_gap } else { 140 }
-    if layout_full != 0 { return make_pane(gap, top_y, usable_w, usable_h) }
+    if layout_full != 0 || ws == 4 { return make_pane(gap, top_y, usable_w, usable_h) }
     let left_pct: u32 = if ws == 0 { 56 } else if ws == 1 { 34 } else if ws == 2 { 54 } else { 46 }
     let left_w: u32 = ((usable_w - gap) * left_pct) / 100
     let right_w: u32 = usable_w - gap - left_w
@@ -509,22 +558,22 @@ fn draw_waybar(w: u32, os: OsState, th: Theme) needs { Hal } {
 
     draw_blood_badge(bx + 8, by + 7, 26, 7, 1, th.accent)
 
-    let wx: u32 = bx + 44
-    for i_u64 in 0..4 {
+    let wx: u32 = bx + 42
+    for i_u64 in 0..5 {
         let i: u32 = i_u64.to_u32()
-        let px: u32 = wx + i * 82
+        let px: u32 = wx + i * 68
         let is_act: bool = (i == os.ws)
-        Hal.fill_rounded_rect(px, by + 7, 76, 26, 7, if is_act { th.accent } else { th.card_bg })
-        let lbl: str = if i == 0 { "1 DEV" } else if i == 1 { "2 FILE" } else if i == 2 { "3 HW" } else { "4 TOOL" }
-        draw_text_trans(px + 12, by + 12, lbl, if is_act { 0xFFFFFF } else { th.text_dim }, 1)
+        Hal.fill_rounded_rect(px, by + 7, 64, 26, 7, if is_act { th.accent } else { th.card_bg })
+        let lbl: str = if i == 0 { "1 DEV" } else if i == 1 { "2 FILE" } else if i == 2 { "3 HW" } else if i == 3 { "4 TOOL" } else { "5 WEB" }
+        draw_text_trans(px + 8, by + 12, lbl, if is_act { 0xFFFFFF } else { th.text_dim }, 1)
     }
 
     let cx: u32 = w / 2
-    let clk_x: u32 = if cx > 98 { cx - 98 } else { 380 }
-    if bx + bw > 346 && clk_x > wx + 330 && clk_x + 196 < bx + bw - 346 {
+    let clk_x: u32 = if cx > 98 { cx - 98 } else { 400 }
+    if bx + bw > 346 && clk_x > wx + 340 && clk_x + 196 < bx + bw - 340 {
         Hal.blend_rounded_rect(clk_x, by + 7, 196, 26, 7, th.card_bg, 190)
         let x: u32 = clk_x + 14
-        x = draw_2digit_trans(x, by + 12, Hal.rtc_hour(), th.text_main, 1)
+        x = draw_2digit_trans(x, by + 12, local_hour(), th.text_main, 1)
         Hal.draw_char_trans(x, by + 12, 58, th.accent_hi, 1)
         x += 8
         x = draw_2digit_trans(x, by + 12, Hal.rtc_min(), th.text_main, 1)
@@ -584,34 +633,34 @@ fn draw_pane_frame(p: Pane, title: str, hint: str, focused: bool, th: Theme) nee
 }
 
 fn redraw_focus_borders(os: OsState, w: u32, h: u32) needs { Hal } {
-    if os.layout_full != 0 { return }
+    if os.layout_full != 0 || os.ws == 4 { return }
     let th: Theme = get_theme(os.theme_id)
     let p0: Pane = get_pane(w, h, os.ws, 0, 0)
     let p1: Pane = get_pane(w, h, os.ws, 1, 0)
     if os.ws == 0 {
-        draw_pane_chrome_only(p0, "Terminal", "F1-F4 WS | F7 Launcher", os.focus == 0, th)
+        draw_pane_chrome_only(p0, "Terminal", "F1-F5 WS | F8 Launcher", os.focus == 0, th)
         draw_pane_chrome_only(p1, "System Monitor", "Live Telemetry", os.focus == 1, th)
     } else if os.ws == 1 {
         draw_pane_chrome_only(p0, "File Manager", "BloodFS", os.focus == 0, th)
-        draw_pane_chrome_only(p1, "Text Editor", "Auto-saved", os.focus == 1, th)
+        draw_pane_chrome_only(p1, "Text Editor", "Arrows | Ctrl+S Save", os.focus == 1, th)
     } else if os.ws == 2 {
-        draw_pane_chrome_only(p0, "PCI Hardware", "Bus 0..7 Scan", os.focus == 0, th)
+        draw_pane_chrome_only(p0, "PCI Hardware", "Vendor/Device DB", os.focus == 0, th)
         draw_pane_chrome_only(p1, "Memory Map", "Limine E820", os.focus == 1, th)
     } else {
         draw_pane_chrome_only(p0, "Calculator", "Click or type", os.focus == 0, th)
-        draw_pane_chrome_only(p1, "Clock & Stopwatch", "CMOS RTC", os.focus == 1, th)
+        draw_pane_chrome_only(p1, "Clock & Timezone", "CMOS RTC", os.focus == 1, th)
     }
     Hal.present()
 }
 
-// ---- Workspace 1 Left: 64-Char Shell with Arguments & History ----
+// ---- Workspace 1 Left: 64-Char Shell with Arguments & 8-Slot History ----
 
 fn term_new(p: Pane) -> TermState {
     TermState {
         col: 0, row: 0,
         max_cols: if p.cw > 18 { p.cw / 9 } else { 20 },
         max_rows: if p.ch > 20 { p.ch / 18 } else { 10 },
-        cmd_len: 0, hist_len: 0
+        cmd_len: 0, hist_count: 0, hist_write: 0, hist_nav: 0
     }
 }
 
@@ -702,14 +751,44 @@ fn pci_class_name(cls: u32, sub: u32) -> str {
     else { "PCI Device" }
 }
 
+fn pci_device_label(ven: u32, dev: u32, cls: u32, sub: u32) -> str {
+    if ven == 0x1022 {
+        if dev == 0x1705 { "AMD Llano Host Bridge" }
+        else if dev == 0x1700 || dev == 0x1701 || dev == 0x1702 || dev == 0x1703 || dev == 0x1704 { "AMD K12/Llano Northbridge" }
+        else if dev == 0x7801 || dev == 0x7804 || dev == 0x4391 { "AMD FCH SATA AHCI" }
+        else if dev == 0x7807 || dev == 0x7808 || dev == 0x7809 || dev == 0x7812 { "AMD FCH USB Controller" }
+        else if dev == 0x780B || dev == 0x4385 { "AMD FCH SMBus" }
+        else if dev == 0x780D || dev == 0x4383 { "AMD FCH Azalia Audio" }
+        else if dev == 0x780E || dev == 0x439D { "AMD FCH LPC Bridge" }
+        else if cls == 6 { "AMD PCIe/Host Bridge" }
+        else { "AMD FCH Device" }
+    } else if ven == 0x1002 {
+        if cls == 3 { "AMD Radeon HD Graphics" }
+        else if cls == 4 { "AMD HDMI HD Audio" }
+        else { "AMD/ATI Device" }
+    } else if ven == 0x10EC {
+        if dev == 0x8168 || dev == 0x8136 || dev == 0x8139 { "Realtek RTL81xx Ethernet" }
+        else if cls == 2 { "Realtek Wi-Fi/Net" }
+        else { "Realtek Card/PCI" }
+    } else if ven == 0x168C { "Qualcomm Atheros Wi-Fi" }
+    else if ven == 0x14E4 { if cls == 2 { "Broadcom Network/Wi-Fi" } else { "Broadcom Device" } }
+    else if ven == 0x8086 {
+        if cls == 2 { "Intel Network/Wi-Fi" }
+        else if cls == 1 && sub == 6 { "Intel SATA AHCI" }
+        else if cls == 3 { "Intel Graphics" }
+        else { "Intel Chipset" }
+    } else if ven == 0x10DE { "NVIDIA GPU/Chipset" }
+    else { pci_class_name(cls, sub) }
+}
+
 fn term_neofetch(mut t: TermState, p: Pane, w: u32, h: u32, os: OsState, th: Theme) needs { Hal } {
     term_print(mut t, p, " +-----+ ", th.accent, th)
-    term_println(mut t, p, "BloodOS v0.7.0 Bare-Metal", th.text_main, th)
+    term_println(mut t, p, "BloodOS v0.8.0 Bare-Metal", th.text_main, th)
     term_print(mut t, p, " | ### | ", th.accent, th)
     term_println(mut t, p, "-------------------------", th.accent_dim, th)
     term_print(mut t, p, " | # # | ", th.accent, th)
     term_print(mut t, p, "Kernel: ", th.accent_hi, th)
-    term_println(mut t, p, "Blood 0.0.28 | PIC 1kHz + HLT", th.text_main, th)
+    term_println(mut t, p, "Blood 0.0.28 | AHCI+BloodWeb", th.text_main, th)
     term_print(mut t, p, " | ### | ", th.accent, th)
     term_print(mut t, p, "CPU:    ", th.accent_hi, th)
     term_print_cpu(mut t, p, th.text_main, th)
@@ -722,7 +801,12 @@ fn term_neofetch(mut t: TermState, p: Pane, w: u32, h: u32, os: OsState, th: The
     term_println(mut t, p, " PCI devs", th.text_dim, th)
     term_print(mut t, p, " | ### | ", th.accent_dim, th)
     term_print(mut t, p, "Disk:   ", th.accent_hi, th)
-    term_print(mut t, p, disk_mode_long(Hal.disk_present()), th.ok_col, th)
+    term_print(mut t, p, disk_mode_short(Hal.disk_present()), th.ok_col, th)
+    if Hal.disk_gb() > 0 {
+        term_print(mut t, p, " ", th.text_dim, th)
+        term_print_u64(mut t, p, Hal.disk_gb().to_u64(), th.text_main, th)
+        term_print(mut t, p, " GB", th.text_dim, th)
+    }
     term_print(mut t, p, " (", th.text_dim, th)
     term_print_u64(mut t, p, fs_count().to_u64(), th.accent_hi, th)
     term_println(mut t, p, " files)", th.text_dim, th)
@@ -736,14 +820,15 @@ fn term_neofetch(mut t: TermState, p: Pane, w: u32, h: u32, os: OsState, th: The
 }
 
 fn draw_term_pane(mut t: TermState, p: Pane, focused: bool, w: u32, h: u32, os: OsState, th: Theme) needs { Hal } {
-    draw_pane_frame(p, "Terminal", "F1-F4 WS | F7 Launcher", focused, th)
+    draw_pane_frame(p, "Terminal", "F1-F5 WS | F8 Launcher", focused, th)
     t.max_cols = if p.cw > 18 { p.cw / 9 } else { 20 }
     t.max_rows = if p.ch > 20 { p.ch / 18 } else { 10 }
     term_clear_body(mut t, p, th)
     t.cmd_len = 0
+    t.hist_nav = 0
     term_neofetch(mut t, p, w, h, os, th)
     term_newline(mut t, p, th)
-    term_println(mut t, p, "Try: help, ls, cat README.md, lspci, mem, edit notes.txt", th.text_dim, th)
+    term_println(mut t, p, "Try: help, ls, wc, grep, tz +1, open blood://home", th.text_dim, th)
     term_newline(mut t, p, th)
     term_prompt(mut t, p, th)
 }
@@ -800,9 +885,23 @@ fn draw_sys_storage_card(p: Pane, th: Theme) needs { Hal } {
     draw_text_trans(p.cx + 14, c3y + 60, "IRQ:     PIC 1000Hz + KBD/Mouse + HLT", th.text_main, 1)
     draw_text_trans(p.cx + 14, c3y + 82, "PCI Bus: ", th.text_dim, 1)
     let px: u32 = draw_u64_trans(p.cx + 86, c3y + 82, Hal.pci_count().to_u64(), th.accent_hi, 1)
-    draw_text_trans(px + 4, c3y + 82, "devices | Disk:", th.text_main, 1)
-    draw_text_trans(px + 132, c3y + 82, disk_mode_short(Hal.disk_present()), th.ok_col, 1)
-    draw_text_trans(p.cx + 14, c3y + 104, "Heap:    0 B (100% Zero-Alloc Kernel)", th.ok_col, 1)
+    draw_text_trans(px + 4, c3y + 82, "devs |", th.text_main, 1)
+    draw_text_trans(px + 60, c3y + 82, disk_mode_short(Hal.disk_present()), th.ok_col, 1)
+    if Hal.disk_gb() > 0 && p.cw > 300 {
+        let gx: u32 = draw_u64_trans(px + 100, c3y + 82, Hal.disk_gb().to_u64(), th.text_main, 1)
+        draw_text_trans(gx + 2, c3y + 82, "GB", th.text_dim, 1)
+    }
+    draw_text_trans(p.cx + 14, c3y + 104, "Drive:   ", th.text_dim, 1)
+    let mlen: u32 = Hal.disk_model_len()
+    if mlen > 0 {
+        let cap_m: u32 = if p.cw > 110 { (p.cw - 102) / 8 } else { 12 }
+        let lim_m: u32 = if mlen > cap_m { cap_m } else { mlen }
+        for mi in 0..lim_m {
+            Hal.draw_char_trans(p.cx + 86 + mi * 8, c3y + 104, Hal.disk_model_byte(mi), th.ok_col, 1)
+        }
+    } else {
+        draw_text_trans(p.cx + 86, c3y + 104, "RAM-only (0 B heap)", th.ok_col, 1)
+    }
 
     if ch_c >= 168 {
         let bw: u32 = if p.cw > 40 { p.cw - 28 } else { 120 }
@@ -824,7 +923,7 @@ fn draw_sys_pane(p: Pane, focused: bool, w: u32, h: u32, os: OsState, th: Theme)
     Hal.fill_rounded_rect(p.cx, p.cy, p.cw, 136, 10, th.card_bg)
     Hal.draw_rect(p.cx, p.cy, p.cw, 136, th.border_dim)
     draw_text_trans(p.cx + 14, p.cy + 12, "SYSTEM OVERVIEW", th.accent_hi, 1)
-    draw_text_trans(p.cx + 14, p.cy + 36, "OS:    BloodOS v0.7.0 (Blood)", th.text_main, 1)
+    draw_text_trans(p.cx + 14, p.cy + 36, "OS:    BloodOS v0.8.0 (Blood)", th.text_main, 1)
     draw_text_trans(p.cx + 14, p.cy + 58, "CPU:   ", th.text_dim, 1)
     let n: u32 = Hal.cpu_brand_len()
     for i in 0..n {
@@ -892,10 +991,97 @@ fn draw_fm_pane(p: Pane, focused: bool, os: OsState, th: Theme) needs { Hal } {
     draw_fm_body(p, os, th)
 }
 
-// ---- Workspace 2 Right: BloodOS Multi-File Text Editor ----
+// ---- Workspace 2 Right: BloodOS Cursor-Based Text Editor ----
 
-fn ed_max_rows(p: Pane) -> u32 { if p.ch > 68 { (p.ch - 60) / 18 } else { 8 } }
+fn ed_max_rows(p: Pane) -> u32 { if p.ch >= 78 { (p.ch - 60) / 18 } else { 8 } }
 fn ed_max_cols(p: Pane) -> u32 { if p.cw > 64 { (p.cw - 56) / 9 } else { 16 } }
+
+fn ed_cursor_line(fid: u32, cur: u32) -> u32 needs { Hal } {
+    let sz: u32 = fs_size(fid)
+    let lim: u32 = if cur > sz { sz } else { cur }
+    let ln: u32 = 0
+    for i in 0..lim {
+        if fs_data_read(fid, i) == 10 { ln += 1 }
+    }
+    ln
+}
+
+fn ed_cursor_col(fid: u32, cur: u32) -> u32 needs { Hal } {
+    let sz: u32 = fs_size(fid)
+    let lim: u32 = if cur > sz { sz } else { cur }
+    let col: u32 = 0
+    for i in 0..lim {
+        if fs_data_read(fid, i) == 10 { col = 0 } else { col += 1 }
+    }
+    col
+}
+
+fn ed_move_up(fid: u32, cur: u32) -> u32 needs { Hal } {
+    let sz: u32 = fs_size(fid)
+    let c: u32 = if cur > sz { sz } else { cur }
+    let col: u32 = ed_cursor_col(fid, c)
+    let ls: u32 = c - col
+    if ls == 0 { return 0 }
+    let prev_end: u32 = ls - 1
+    let prev_start: u32 = prev_end
+    while (prev_start > 0 && fs_data_read(fid, prev_start - 1) != 10) { prev_start -= 1 }
+    let prev_len: u32 = prev_end - prev_start
+    if col > prev_len { prev_end } else { prev_start + col }
+}
+
+fn ed_move_down(fid: u32, cur: u32) -> u32 needs { Hal } {
+    let sz: u32 = fs_size(fid)
+    let c: u32 = if cur > sz { sz } else { cur }
+    let col: u32 = ed_cursor_col(fid, c)
+    let eol: u32 = c
+    while (eol < sz && fs_data_read(fid, eol) != 10) { eol += 1 }
+    if eol >= sz { return sz }
+    let next_start: u32 = eol + 1
+    let next_end: u32 = next_start
+    while (next_end < sz && fs_data_read(fid, next_end) != 10) { next_end += 1 }
+    let next_len: u32 = next_end - next_start
+    if col > next_len { next_end } else { next_start + col }
+}
+
+fn ed_insert_char(fid: u32, mut os: OsState, ch: u32) -> bool needs { Hal } {
+    let sz: u32 = fs_size(fid)
+    if sz >= FS_FILE_CAP { return false }
+    let cur: u32 = if os.ed_cursor > sz { sz } else { os.ed_cursor }
+    let i: u32 = sz
+    while (i > cur) {
+        fs_data_write(fid, i, fs_data_read(fid, i - 1))
+        i -= 1
+    }
+    fs_data_write(fid, cur, ch)
+    fs_set_size(fid, sz + 1)
+    os.ed_cursor = cur + 1
+    true
+}
+
+fn ed_backspace(fid: u32, mut os: OsState) -> bool needs { Hal } {
+    let sz: u32 = fs_size(fid)
+    let cur: u32 = if os.ed_cursor > sz { sz } else { os.ed_cursor }
+    if cur == 0 || sz == 0 { return false }
+    let i: u32 = cur - 1
+    while (i + 1 < sz) {
+        fs_data_write(fid, i, fs_data_read(fid, i + 1))
+        i += 1
+    }
+    fs_set_size(fid, sz - 1)
+    os.ed_cursor = cur - 1
+    true
+}
+
+fn ed_ensure_visible(mut os: OsState, p: Pane) needs { Hal } {
+    let fid: u32 = os.active_file
+    if fid >= FS_MAX_FILES || fs_used(fid) == 0 { return }
+    let sz: u32 = fs_size(fid)
+    if os.ed_cursor > sz { os.ed_cursor = sz }
+    let cln: u32 = ed_cursor_line(fid, os.ed_cursor)
+    let max_r: u32 = ed_max_rows(p)
+    if cln < os.ed_scroll { os.ed_scroll = cln }
+    else if cln >= os.ed_scroll + max_r { os.ed_scroll = cln + 1 - max_r }
+}
 
 fn draw_editor_body(p: Pane, os: OsState, th: Theme) needs { Hal } {
     Hal.fill_rounded_rect(p.cx, p.cy, p.cw, p.ch - 6, 10, th.card_bg)
@@ -907,78 +1093,101 @@ fn draw_editor_body(p: Pane, os: OsState, th: Theme) needs { Hal } {
         return
     }
 
+    let sz: u32 = fs_size(fid)
+    let cur: u32 = if os.ed_cursor > sz { sz } else { os.ed_cursor }
+    let cln: u32 = ed_cursor_line(fid, cur)
+    let ccol: u32 = ed_cursor_col(fid, cur)
+
     // Status bar inside editor top
     Hal.fill_rounded_rect(p.cx + 2, p.cy + 2, p.cw - 4, 26, 8, th.win_title)
     let nlen: u32 = fs_name_len(fid)
-    for ci in 0..nlen {
+    let max_nl: u32 = if nlen > 18 { 18 } else { nlen }
+    for ci in 0..max_nl {
         Hal.draw_char_trans(p.cx + 12 + ci * 8, p.cy + 7, fs_name_byte(fid, ci), th.accent_hi, 1)
     }
-    let sz: u32 = fs_size(fid)
     if p.cw > 220 {
-        // Clickable [Save] pill on the right of editor status bar
         Hal.fill_rounded_rect(p.cx + p.cw - 62, p.cy + 4, 56, 22, 6, th.card_bg)
         draw_text_trans(p.cx + p.cw - 50, p.cy + 7, "Save", th.ok_col, 1)
     }
-    if p.cw > 320 {
-        let sx: u32 = draw_u64_trans(p.cx + p.cw - 178, p.cy + 7, sz.to_u64(), th.ok_col, 1)
-        draw_text_trans(sx + 4, p.cy + 7, "/ 2048 B", th.text_dim, 1)
+    if p.cw > 360 {
+        draw_text_trans(p.cx + p.cw - 202, p.cy + 7, "Ln", th.text_dim, 1)
+        let lx: u32 = draw_u64_trans(p.cx + p.cw - 182, p.cy + 7, (cln + 1).to_u64(), th.text_main, 1)
+        Hal.draw_char_trans(lx, p.cy + 7, 58, th.text_dim, 1)
+        let cx2: u32 = draw_u64_trans(lx + 8, p.cy + 7, (ccol + 1).to_u64(), th.text_main, 1)
+        let sx: u32 = draw_u64_trans(cx2 + 10, p.cy + 7, sz.to_u64(), th.ok_col, 1)
+        draw_text_trans(sx, p.cy + 7, "B", th.text_dim, 1)
     }
-    if p.cw > 420 && os.disk_msg == 1 {
-        draw_text_trans(p.cx + p.cw - 246, p.cy + 7, "Saved!", th.ok_col, 1)
-    } else if p.cw > 420 && os.disk_msg == 2 {
-        draw_text_trans(p.cx + p.cw - 246, p.cy + 7, "NoDisk", th.warn_col, 1)
+    if p.cw > 450 && os.disk_msg == 1 {
+        draw_text_trans(p.cx + p.cw - 268, p.cy + 7, "Saved!", th.ok_col, 1)
+    } else if p.cw > 450 && os.disk_msg == 2 {
+        draw_text_trans(p.cx + p.cw - 268, p.cy + 7, "NoDisk", th.warn_col, 1)
     }
 
-    // Line-numbered text area
+    // Line-numbered scrollable text area
     let max_c: u32 = ed_max_cols(p)
     let max_r: u32 = ed_max_rows(p)
-    let col: u32 = 0
-    let row: u32 = 0
-    let line_num: u32 = 1
     let text_x: u32 = p.cx + 42
     let text_y: u32 = p.cy + 36
+    let scroll: u32 = os.ed_scroll
 
-    // Gutter background
     Hal.fill_rect(p.cx + 2, p.cy + 30, 34, p.ch - 38, th.bg_void)
-    let _ = draw_u64_trans(p.cx + 10, text_y, 1, th.text_dim, 1)
+
+    let line_idx: u32 = 0
+    let col: u32 = 0
+    let cur_drawn: bool = false
+
+    // Draw line number for first visible line if scroll == 0
+    if scroll == 0 {
+        let _ = draw_u64_trans(p.cx + 10, text_y, 1, th.text_dim, 1)
+    }
 
     for i in 0..sz {
+        if i == cur && line_idx >= scroll && line_idx < scroll + max_r && col < max_c {
+            let vrow: u32 = line_idx - scroll
+            Hal.fill_rounded_rect(text_x + col * 9, text_y + vrow * 18 + 1, 3, 15, 1, th.accent_hi)
+            cur_drawn = true
+        }
         let ch: u32 = fs_data_read(fid, i)
         if ch == 10 {
+            line_idx += 1
             col = 0
-            row += 1
-            line_num += 1
-            if row < max_r {
-                let _ = draw_u64_trans(p.cx + 10, text_y + row * 18, line_num.to_u64(), th.text_dim, 1)
+            if line_idx >= scroll && line_idx < scroll + max_r {
+                let vrow: u32 = line_idx - scroll
+                let _ = draw_u64_trans(p.cx + 10, text_y + vrow * 18, (line_idx + 1).to_u64(), th.text_dim, 1)
             }
-        } else if row < max_r {
-            Hal.draw_char_trans(text_x + col * 9, text_y + row * 18, ch, th.text_main, 1)
+        } else {
+            if line_idx >= scroll && line_idx < scroll + max_r && col < max_c {
+                let vrow: u32 = line_idx - scroll
+                Hal.draw_char_trans(text_x + col * 9, text_y + vrow * 18, ch, th.text_main, 1)
+            }
             col += 1
-            if col >= max_c { col = 0; row += 1 }
         }
     }
-    if row < max_r {
-        Hal.fill_rounded_rect(text_x + col * 9, text_y + row * 18 + 1, 3, 15, 1, th.accent)
+    if !cur_drawn && cur == sz && line_idx >= scroll && line_idx < scroll + max_r {
+        let vrow: u32 = line_idx - scroll
+        let dcol: u32 = if col >= max_c { max_c - 1 } else { col }
+        Hal.fill_rounded_rect(text_x + dcol * 9, text_y + vrow * 18 + 1, 3, 15, 1, th.accent_hi)
     }
 }
 
 fn draw_editor_pane(p: Pane, focused: bool, os: OsState, th: Theme) needs { Hal } {
-    draw_pane_frame(p, "Text Editor", "Auto-saved", focused, th)
+    draw_pane_frame(p, "Text Editor", "Arrows | Ctrl+S Save", focused, th)
     draw_editor_body(p, os, th)
 }
 
-// ---- Workspace 3 Left: Real PCI Hardware Inspector ----
+// ---- Workspace 3 Left: Real PCI Hardware Inspector v2 ----
 
 fn draw_pci_pane(p: Pane, focused: bool, th: Theme) needs { Hal } {
-    draw_pane_frame(p, "PCI Hardware", "Bus 0..7 Scan", focused, th)
+    draw_pane_frame(p, "PCI Hardware", "Vendor/Device DB", focused, th)
     Hal.fill_rounded_rect(p.cx, p.cy, p.cw, p.ch - 6, 10, th.card_bg)
     Hal.draw_rect(p.cx, p.cy, p.cw, p.ch - 6, th.border_dim)
 
-    draw_text_trans(p.cx + 12, p.cy + 10, "BDF      VEN:DEV    CLASS", th.accent_hi, 1)
+    draw_text_trans(p.cx + 12, p.cy + 10, "BDF     VEN:DEV   HARDWARE", th.accent_hi, 1)
     Hal.fill_rect(p.cx + 10, p.cy + 30, p.cw - 20, 1, th.border_dim)
 
     let cnt: u32 = Hal.pci_count()
-    let max_rows: u32 = if p.ch > 50 { (p.ch - 46) / 20 } else { 8 }
+    let footer_h: u32 = if Hal.disk_present() != 0 { 34 } else { 0 }
+    let max_rows: u32 = if p.ch > 50 + footer_h { (p.ch - 46 - footer_h) / 20 } else { 8 }
     let lim: u32 = if cnt > max_rows { max_rows } else { cnt }
 
     for i in 0..lim {
@@ -993,15 +1202,32 @@ fn draw_pci_pane(p: Pane, focused: bool, th: Theme) needs { Hal } {
         Hal.draw_char_trans(x, ry, 46, th.text_dim, 1)
         let _ = draw_hex_u32(x + 8, ry, fn_num, 1, th.text_dim)
 
-        let vx: u32 = draw_hex_u32(p.cx + 84, ry, Hal.pci_vendor(i), 4, th.text_main)
+        let ven: u32 = Hal.pci_vendor(i)
+        let dev: u32 = Hal.pci_device(i)
+        let vx: u32 = draw_hex_u32(p.cx + 76, ry, ven, 4, th.text_main)
         Hal.draw_char_trans(vx, ry, 58, th.accent, 1)
-        let _ = draw_hex_u32(vx + 8, ry, Hal.pci_device(i), 4, th.text_main)
+        let _ = draw_hex_u32(vx + 8, ry, dev, 4, th.text_main)
 
         let cls: u32 = Hal.pci_class(i)
         let sub: u32 = Hal.pci_subclass(i)
-        let cname: str = pci_class_name(cls, sub)
+        let cname: str = pci_device_label(ven, dev, cls, sub)
         let ccol: u32 = if cls == 3 || cls == 2 { th.ok_col } else if cls == 1 { th.accent_hi } else { th.text_dim }
-        draw_text_trans(p.cx + 172, ry, cname, ccol, 1)
+        draw_text_trans(p.cx + 156, ry, cname, ccol, 1)
+    }
+
+    if Hal.disk_present() != 0 && p.ch > 80 {
+        let fy: u32 = p.cy + p.ch - 36
+        Hal.fill_rect(p.cx + 10, fy - 4, p.cw - 20, 1, th.border_dim)
+        draw_text_trans(p.cx + 12, fy + 4, "SATA:", th.accent_hi, 1)
+        let mlen: u32 = Hal.disk_model_len()
+        let lim_m: u32 = if mlen > 26 { 26 } else { mlen }
+        for mi in 0..lim_m {
+            Hal.draw_char_trans(p.cx + 60 + mi * 8, fy + 4, Hal.disk_model_byte(mi), th.ok_col, 1)
+        }
+        if Hal.disk_gb() > 0 && p.cw > 340 {
+            let gx: u32 = draw_u64_trans(p.cx + p.cw - 64, fy + 4, Hal.disk_gb().to_u64(), th.text_main, 1)
+            draw_text_trans(gx + 2, fy + 4, "GB", th.text_dim, 1)
+        }
     }
 }
 
@@ -1140,23 +1366,31 @@ fn draw_calc_pane(p: Pane, focused: bool, c: CalcState, th: Theme) needs { Hal }
     draw_calc_body(p, c, th)
 }
 
-// ---- Workspace 4 Right: Clock & Stopwatch ----
+// ---- Workspace 4 Right: Clock, Timezone & Stopwatch ----
 
 fn draw_clock_body(p: Pane, os: OsState, th: Theme) needs { Hal } {
-    Hal.fill_rounded_rect(p.cx, p.cy + 6, p.cw, 130, 10, th.card_bg)
-    Hal.draw_rect(p.cx, p.cy + 6, p.cw, 130, th.border_dim)
+    Hal.fill_rounded_rect(p.cx, p.cy + 6, p.cw, 134, 10, th.card_bg)
+    Hal.draw_rect(p.cx, p.cy + 6, p.cw, 134, th.border_dim)
     draw_text_trans(p.cx + 16, p.cy + 16, "HARDWARE RTC CLOCK", th.accent_hi, 1)
 
     let tx: u32 = p.cx + 24
-    let ty: u32 = p.cy + 46
-    let x1: u32 = draw_2digit_trans(tx, ty, Hal.rtc_hour(), th.text_main, 3)
+    let ty: u32 = p.cy + 42
+    let x1: u32 = draw_2digit_trans(tx, ty, local_hour(), th.text_main, 3)
     Hal.draw_char_trans(x1, ty, 58, th.accent, 3)
     let x2: u32 = draw_2digit_trans(x1 + 24, ty, Hal.rtc_min(), th.text_main, 3)
     Hal.draw_char_trans(x2, ty, 58, th.accent, 3)
     let _ = draw_2digit_trans(x2 + 24, ty, Hal.rtc_sec(), th.text_dim, 3)
 
-    let sy: u32 = p.cy + 150
-    if p.ch >= 278 {
+    // Timezone controls: [-] [UTC+1] [+]
+    Hal.fill_rounded_rect(p.cx + 24, p.cy + 104, 30, 24, 6, th.win_title)
+    draw_text_trans(p.cx + 35, p.cy + 108, "-", th.accent_hi, 1)
+    Hal.fill_rounded_rect(p.cx + 60, p.cy + 104, 72, 24, 6, th.bg_void)
+    let _ = draw_tz_label(p.cx + 72, p.cy + 108, th.ok_col)
+    Hal.fill_rounded_rect(p.cx + 138, p.cy + 104, 30, 24, 6, th.win_title)
+    draw_text_trans(p.cx + 149, p.cy + 108, "+", th.accent_hi, 1)
+
+    let sy: u32 = p.cy + 154
+    if p.ch >= 282 {
         Hal.fill_rounded_rect(p.cx, sy, p.cw, 126, 10, th.card_bg)
         Hal.draw_rect(p.cx, sy, p.cw, 126, th.border_dim)
         draw_text_trans(p.cx + 16, sy + 12, "STOPWATCH  (Space start/stop | R reset)", th.accent_hi, 1)
@@ -1175,15 +1409,416 @@ fn draw_clock_body(p: Pane, os: OsState, th: Theme) needs { Hal } {
 }
 
 fn draw_clock_pane(p: Pane, focused: bool, os: OsState, th: Theme) needs { Hal } {
-    draw_pane_frame(p, "Clock & Stopwatch", "CMOS RTC", focused, th)
+    draw_pane_frame(p, "Clock & Timezone", "CMOS RTC", focused, th)
     draw_clock_body(p, os, th)
+}
+
+// ---- Workspace 5: BloodWeb HTML Browser (100% written in Blood) ----
+
+fn ascii_lower(c: u32) -> u32 {
+    if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+
+fn web_page_putc(mut plen: u32, ch: u32) needs { Hal } {
+    if plen < WEB_PAGE_CAP {
+        Hal.mem_write(WEB_PAGE_BUF + plen, ch)
+        plen += 1
+    }
+}
+
+fn web_page_puts(mut plen: u32, s: str) needs { Hal } {
+    for i in 0..s.len() { web_page_putc(mut plen, s.byte(i).to_u32()) }
+}
+
+fn web_page_put_u64(mut plen: u32, val: u64) needs { Hal } {
+    if val == 0 { web_page_putc(mut plen, 48); return }
+    let div: u64 = 1
+    while (val / div >= 10) { div *= 10 }
+    let rem: u64 = val
+    while (div > 0) {
+        web_page_putc(mut plen, 48 + (rem / div).to_u32())
+        rem = rem % div
+        div /= 10
+    }
+}
+
+fn web_url_set_str(mut os: OsState, s: str) needs { Hal } {
+    let n: u32 = if s.len().to_u32() > WEB_URL_MAX { WEB_URL_MAX } else { s.len().to_u32() }
+    for i in 0..n { Hal.mem_write(WEB_URL_BUF + i, s.byte(i.to_u64()).to_u32()) }
+    os.web_url_len = n
+}
+
+fn web_url_eq(os: OsState, target: str) -> bool needs { Hal } {
+    if os.web_url_len != target.len().to_u32() { return false }
+    for i in 0..os.web_url_len {
+        if ascii_lower(Hal.mem_read(WEB_URL_BUF + i)) != ascii_lower(target.byte(i.to_u64()).to_u32()) { return false }
+    }
+    true
+}
+
+fn web_url_starts(os: OsState, prefix: str) -> bool needs { Hal } {
+    let pl: u32 = prefix.len().to_u32()
+    if os.web_url_len < pl { return false }
+    for i in 0..pl {
+        if ascii_lower(Hal.mem_read(WEB_URL_BUF + i)) != ascii_lower(prefix.byte(i.to_u64()).to_u32()) { return false }
+    }
+    true
+}
+
+fn web_hist_push(mut os: OsState) needs { Hal } {
+    if os.web_hist_len > 0 && os.web_hist_idx + 1 < os.web_hist_len {
+        os.web_hist_len = os.web_hist_idx + 1
+    }
+    let slot: u32 = if os.web_hist_len < WEB_HIST_MAX {
+        let s: u32 = os.web_hist_len
+        os.web_hist_len += 1
+        s
+    } else {
+        for k in 0..(WEB_HIST_MAX - 1) {
+            let src_b: u32 = WEB_HIST_BASE + (k + 1) * 64
+            let dst_b: u32 = WEB_HIST_BASE + k * 64
+            for j_u64 in 0..64 {
+                let j: u32 = j_u64.to_u32()
+                Hal.mem_write(dst_b + j, Hal.mem_read(src_b + j))
+            }
+        }
+        WEB_HIST_MAX - 1
+    }
+    let base: u32 = WEB_HIST_BASE + slot * 64
+    Hal.mem_write(base, os.web_url_len)
+    for i in 0..os.web_url_len { Hal.mem_write(base + 1 + i, Hal.mem_read(WEB_URL_BUF + i)) }
+    os.web_hist_idx = slot
+}
+
+fn web_hist_restore(mut os: OsState, idx: u32) needs { Hal } {
+    if idx >= os.web_hist_len { return }
+    let base: u32 = WEB_HIST_BASE + idx * 64
+    let n: u32 = Hal.mem_read(base)
+    let clen: u32 = if n > WEB_URL_MAX { WEB_URL_MAX } else { n }
+    for i in 0..clen { Hal.mem_write(WEB_URL_BUF + i, Hal.mem_read(base + 1 + i)) }
+    os.web_url_len = clen
+    os.web_hist_idx = idx
+}
+
+fn web_load_current(mut os: OsState) needs { Hal } {
+    let plen: u32 = 0
+    if web_url_eq(os, "blood://home") {
+        web_page_puts(mut plen, "<h1>BloodWeb Browser</h1><p>A bare-metal HTML &amp; hypertext browser written <b>100% in Blood</b> with zero heap allocation.</p><hr><h2>Quick Navigation</h2><li><a href=\"blood://sys\">blood://sys</a> - Live Hardware &amp; AHCI Storage Report</li><li><a href=\"blood://files\">blood://files</a> - Browse BloodFS Disk Files</li><li><a href=\"file://index.html\">file://index.html</a> - Open editable HTML page from disk</li><li><a href=\"blood://docs\">blood://docs</a> - BloodOS v0.8.0 User Manual</li><hr><h2>Supported HTML Tags</h2><p>Renders <code>&lt;h1&gt;</code>, <code>&lt;h2&gt;</code>, <code>&lt;p&gt;</code>, <code>&lt;b&gt;</code>, <code>&lt;code&gt;</code>, <code>&lt;li&gt;</code>, <code>&lt;hr&gt;</code>, and clickable <code>&lt;a href=\"...\"&gt;</code> links directly to the 32bpp framebuffer.</p>")
+    } else if web_url_eq(os, "blood://docs") {
+        web_page_puts(mut plen, "<h1>BloodOS v0.8.0 Manual</h1><p>Bare-metal x86_64 OS written in Blood (0 B heap, Limine v9).</p><hr><h2>Workspaces &amp; Shortcuts</h2><li><code>F1</code> DEV: Terminal + Live System Monitor</li><li><code>F2</code> FILE: BloodFS Manager + Cursor Text Editor (<code>Ctrl+S</code> saves)</li><li><code>F3</code> HW: PCI Vendor/Device Inspector + Limine Memory Map</li><li><code>F4</code> TOOL: Calculator + RTC Clock &amp; Timezone</li><li><code>F5</code> WEB: BloodWeb HTML Browser | <code>F8</code> Command Launcher</li><hr><h2>Shell Power Tools</h2><p>Try <code>ls</code>, <code>cat</code>, <code>wc</code>, <code>grep</code>, <code>head</code>, <code>tail</code>, <code>stat</code>, <code>cp</code>, <code>mv</code>, <code>write</code>, <code>hexdump</code>, <code>tz +1</code>, <code>open blood://sys</code>, and <code>save</code>.</p><p><a href=\"blood://home\">Back to Home</a></p>")
+    } else if web_url_eq(os, "blood://sys") {
+        web_page_puts(mut plen, "<h1>Live System Report</h1><hr><h2>Hardware</h2><li>CPU: <b>")
+        let clen: u32 = Hal.cpu_brand_len()
+        for ci in 0..clen { web_page_putc(mut plen, Hal.cpu_brand_byte(ci)) }
+        web_page_puts(mut plen, "</b></li><li>Usable RAM: <b>")
+        web_page_put_u64(mut plen, Hal.ram_usable_mb().to_u64())
+        web_page_puts(mut plen, " MB</b> (Total: ")
+        web_page_put_u64(mut plen, Hal.ram_total_mb().to_u64())
+        web_page_puts(mut plen, " MB)</li><li>PCI Bus: <b>")
+        web_page_put_u64(mut plen, Hal.pci_count().to_u64())
+        web_page_puts(mut plen, " devices</b> detected</li><li>Storage: <b>")
+        web_page_puts(mut plen, disk_mode_long(Hal.disk_present()))
+        if Hal.disk_gb() > 0 {
+            web_page_puts(mut plen, " (")
+            web_page_put_u64(mut plen, Hal.disk_gb().to_u64())
+            web_page_puts(mut plen, " GB)")
+        }
+        web_page_puts(mut plen, "</b> ")
+        let mlen: u32 = Hal.disk_model_len()
+        for mi in 0..mlen { web_page_putc(mut plen, Hal.disk_model_byte(mi)) }
+        web_page_puts(mut plen, "</li><hr><p><a href=\"blood://home\">Home</a> | <a href=\"blood://files\">Browse BloodFS</a></p>")
+    } else if web_url_eq(os, "blood://files") {
+        web_page_puts(mut plen, "<h1>BloodFS Directory</h1><p>Click any file below to view it in BloodWeb:</p><hr>")
+        for id in 0..FS_MAX_FILES {
+            if fs_used(id) != 0 {
+                web_page_puts(mut plen, "<li><a href=\"file://")
+                let nl: u32 = fs_name_len(id)
+                for ci in 0..nl { web_page_putc(mut plen, fs_name_byte(id, ci)) }
+                web_page_puts(mut plen, "\">")
+                for ci in 0..nl { web_page_putc(mut plen, fs_name_byte(id, ci)) }
+                web_page_puts(mut plen, "</a>  (")
+                web_page_put_u64(mut plen, fs_size(id).to_u64())
+                web_page_puts(mut plen, " bytes)</li>")
+            }
+        }
+        web_page_puts(mut plen, "<hr><p><a href=\"blood://home\">Back to Home</a></p>")
+    } else if web_url_starts(os, "file://") {
+        let flen: u32 = os.web_url_len - 7
+        let found: u32 = 99
+        for id in 0..FS_MAX_FILES {
+            if fs_used(id) != 0 && fs_name_len(id) == flen {
+                let ok: bool = true
+                for ci in 0..flen {
+                    if fs_name_byte(id, ci) != Hal.mem_read(WEB_URL_BUF + 7 + ci) { ok = false }
+                }
+                if ok { found = id }
+            }
+        }
+        if found < FS_MAX_FILES {
+            let sz: u32 = fs_size(found)
+            for ci in 0..sz { web_page_putc(mut plen, fs_data_read(found, ci)) }
+        } else {
+            web_page_puts(mut plen, "<h1>404 - File Not Found</h1><p>The requested file does not exist in BloodFS.</p><p><a href=\"blood://files\">Browse BloodFS</a> | <a href=\"blood://home\">Home</a></p>")
+        }
+    } else if web_url_starts(os, "http://") || web_url_starts(os, "https://") {
+        web_page_puts(mut plen, "<h1>Offline - Network Stack Pending</h1><p>BloodWeb HTML engine is active, but live HTTP/TCP requires a bare-metal NIC driver.</p><hr><h2>Detected Network Hardware</h2>")
+        let cnt: u32 = Hal.pci_count()
+        let net_found: u32 = 0
+        for i in 0..cnt {
+            if Hal.pci_class(i) == 2 {
+                web_page_puts(mut plen, "<li><b>")
+                web_page_puts(mut plen, pci_device_label(Hal.pci_vendor(i), Hal.pci_device(i), 2, Hal.pci_subclass(i)))
+                web_page_puts(mut plen, "</b></li>")
+                net_found += 1
+            }
+        }
+        if net_found == 0 { web_page_puts(mut plen, "<li>No PCI network controller found.</li>") }
+        web_page_puts(mut plen, "<hr><p><a href=\"blood://home\">Back to Home</a></p>")
+    } else {
+        web_page_puts(mut plen, "<h1>Unknown URL Scheme</h1><p>Try <code>blood://home</code>, <code>blood://sys</code>, <code>blood://files</code>, or <code>file://index.html</code>.</p><p><a href=\"blood://home\">Go Home</a></p>")
+    }
+    os.web_page_len = plen
+}
+
+fn web_navigate_str(mut os: OsState, s: str) needs { Hal } {
+    web_url_set_str(mut os, s)
+    web_hist_push(mut os)
+    web_load_current(mut os)
+}
+
+fn web_record_link(mut os: OsState, x: u32, y: u32, w: u32, h: u32, href_start: u32, href_len: u32) needs { Hal } {
+    if os.web_link_cnt >= WEB_LINKS_MAX || href_len == 0 { return }
+    let base: u32 = WEB_LINKS_BASE + os.web_link_cnt * 64
+    Hal.mem_write(base + 0, x & 255); Hal.mem_write(base + 1, (x >> 8) & 255)
+    Hal.mem_write(base + 2, y & 255); Hal.mem_write(base + 3, (y >> 8) & 255)
+    Hal.mem_write(base + 4, w & 255); Hal.mem_write(base + 5, (w >> 8) & 255)
+    Hal.mem_write(base + 6, h & 255); Hal.mem_write(base + 7, (h >> 8) & 255)
+    let clen: u32 = if href_len > 54 { 54 } else { href_len }
+    Hal.mem_write(base + 8, clen)
+    for i in 0..clen {
+        Hal.mem_write(base + 9 + i, Hal.mem_read(WEB_PAGE_BUF + href_start + i))
+    }
+    os.web_link_cnt += 1
+}
+
+fn web_tag_match(pos: u32, close: u32, tag: str) -> bool needs { Hal } {
+    let tl: u32 = tag.len().to_u32()
+    if pos + tl > close { return false }
+    for i in 0..tl {
+        if ascii_lower(Hal.mem_read(WEB_PAGE_BUF + pos + i)) != ascii_lower(tag.byte(i.to_u64()).to_u32()) { return false }
+    }
+    if pos + tl == close { return true }
+    let nxt: u32 = Hal.mem_read(WEB_PAGE_BUF + pos + tl)
+    nxt == 32 || nxt == 47 || nxt == 62
+}
+
+fn web_prefix_match(pos: u32, plen: u32, s: str) -> bool needs { Hal } {
+    let tl: u32 = s.len().to_u32()
+    if pos + tl > plen { return false }
+    for i in 0..tl {
+        if ascii_lower(Hal.mem_read(WEB_PAGE_BUF + pos + i)) != ascii_lower(s.byte(i.to_u64()).to_u32()) { return false }
+    }
+    true
+}
+
+fn draw_web_body(p: Pane, mut os: OsState, th: Theme) needs { Hal } {
+    Hal.fill_rect(p.cx, p.cy, p.cw, p.ch, th.win_bg)
+
+    // Row 1: Browser Toolbar: [<] [>] [Home] [URL Bar] [Go]
+    let ty: u32 = p.cy
+    Hal.fill_rounded_rect(p.cx, ty, 30, 28, 6, th.card_bg)
+    draw_text_trans(p.cx + 11, ty + 6, "<", if os.web_hist_idx > 0 { th.text_main } else { th.text_dim }, 1)
+    Hal.fill_rounded_rect(p.cx + 34, ty, 30, 28, 6, th.card_bg)
+    draw_text_trans(p.cx + 45, ty + 6, ">", if os.web_hist_idx + 1 < os.web_hist_len { th.text_main } else { th.text_dim }, 1)
+    Hal.fill_rounded_rect(p.cx + 68, ty, 52, 28, 6, th.card_bg)
+    draw_text_trans(p.cx + 78, ty + 6, "Home", th.accent_hi, 1)
+
+    let url_x: u32 = p.cx + 126
+    let url_w: u32 = if p.cw > 186 { p.cw - 180 } else { 120 }
+    Hal.fill_rounded_rect(url_x, ty, url_w, 28, 6, th.bg_void)
+    Hal.draw_rect(url_x, ty, url_w, 28, if os.web_url_focus != 0 { th.accent } else { th.border_dim })
+    let max_uc: u32 = if url_w > 24 { (url_w - 20) / 8 } else { 10 }
+    let show_u: u32 = if os.web_url_len > max_uc { max_uc } else { os.web_url_len }
+    for ui in 0..show_u {
+        Hal.draw_char_trans(url_x + 10 + ui * 8, ty + 6, Hal.mem_read(WEB_URL_BUF + ui), th.text_main, 1)
+    }
+    if os.web_url_focus != 0 {
+        Hal.fill_rounded_rect(url_x + 10 + show_u * 8, ty + 6, 3, 15, 1, th.accent_hi)
+    }
+
+    let go_x: u32 = url_x + url_w + 6
+    Hal.fill_rounded_rect(go_x, ty, 46, 28, 6, th.accent)
+    draw_text_trans(go_x + 15, ty + 6, "Go", 0xFFFFFF, 1)
+
+    // Row 2: Bookmarks bar
+    let by: u32 = ty + 34
+    for bi_u64 in 0..5 {
+        let bi: u32 = bi_u64.to_u32()
+        let bx: u32 = p.cx + bi * 92
+        Hal.fill_rounded_rect(bx, by, 86, 22, 5, th.card_bg)
+        let blbl: str = if bi == 0 { "Home" } else if bi == 1 { "Docs" } else if bi == 2 { "System" } else if bi == 3 { "Files" } else { "index.html" }
+        draw_text_trans(bx + 8, by + 3, blbl, th.text_dim, 1)
+    }
+
+    // Row 3: HTML Viewport
+    let vx: u32 = p.cx
+    let vy: u32 = by + 28
+    let vw: u32 = p.cw
+    let vh: u32 = if p.ch > 68 { p.ch - 68 } else { 120 }
+    Hal.fill_rounded_rect(vx, vy, vw, vh, 10, th.card_bg)
+    Hal.draw_rect(vx, vy, vw, vh, th.border_dim)
+
+    // Render HTML from WEB_PAGE_BUF[0..web_page_len]
+    os.web_link_cnt = 0
+    let plen: u32 = os.web_page_len
+    let cx: u32 = vx + 18
+    let cy: u32 = vy + 14
+    let max_x: u32 = vx + vw - 18
+    let max_y: u32 = vy + vh - 22
+
+    let mode_h1: u32 = 0
+    let mode_h2: u32 = 0
+    let mode_b: u32  = 0
+    let mode_code: u32 = 0
+    let in_link: u32 = 0
+    let link_href_s: u32 = 0
+    let link_href_l: u32 = 0
+    let link_x0: u32 = 0
+    let link_y0: u32 = 0
+
+    let i: u32 = 0
+    while (i < plen && cy < max_y) {
+        let ch: u32 = Hal.mem_read(WEB_PAGE_BUF + i)
+        if ch == 60 { // '<' HTML tag
+            let close: u32 = i + 1
+            while (close < plen && Hal.mem_read(WEB_PAGE_BUF + close) != 62) { close += 1 }
+            if web_tag_match(i + 1, close, "h1") {
+                if cx > vx + 18 { cx = vx + 18; cy += 22 }
+                mode_h1 = 1
+            } else if web_tag_match(i + 1, close, "/h1") {
+                mode_h1 = 0; cx = vx + 18; cy += 36
+            } else if web_tag_match(i + 1, close, "h2") {
+                if cx > vx + 18 { cx = vx + 18; cy += 22 }
+                mode_h2 = 1
+            } else if web_tag_match(i + 1, close, "/h2") {
+                mode_h2 = 0; cx = vx + 18; cy += 24
+            } else if web_tag_match(i + 1, close, "p") {
+                if cx > vx + 18 { cx = vx + 18; cy += 20 }
+            } else if web_tag_match(i + 1, close, "/p") || web_tag_match(i + 1, close, "br") {
+                cx = vx + 18; cy += 22
+            } else if web_tag_match(i + 1, close, "hr") {
+                if cx > vx + 18 { cx = vx + 18; cy += 22 }
+                if cy + 6 < vy + vh {
+                    Hal.fill_rect(vx + 18, cy + 4, vw - 36, 1, th.border_dim)
+                }
+                cy += 14
+            } else if web_tag_match(i + 1, close, "li") {
+                if cx > vx + 18 { cx = vx + 18; cy += 20 }
+                if cy + 12 < vy + vh {
+                    Hal.fill_rounded_rect(vx + 22, cy + 6, 5, 5, 2, th.accent)
+                }
+                cx = vx + 34
+            } else if web_tag_match(i + 1, close, "/li") {
+                cx = vx + 18; cy += 20
+            } else if web_tag_match(i + 1, close, "b") {
+                mode_b = 1
+            } else if web_tag_match(i + 1, close, "/b") {
+                mode_b = 0
+            } else if web_tag_match(i + 1, close, "code") {
+                mode_code = 1
+            } else if web_tag_match(i + 1, close, "/code") {
+                mode_code = 0
+            } else if web_tag_match(i + 1, close, "a") {
+                // Parse href="..."
+                let q1: u32 = i + 2
+                while (q1 < close && Hal.mem_read(WEB_PAGE_BUF + q1) != 34) { q1 += 1 }
+                if q1 + 1 < close {
+                    let q2: u32 = q1 + 1
+                    while (q2 < close && Hal.mem_read(WEB_PAGE_BUF + q2) != 34) { q2 += 1 }
+                    link_href_s = q1 + 1
+                    link_href_l = q2 - (q1 + 1)
+                    in_link = 1
+                    link_x0 = cx
+                    link_y0 = cy
+                }
+            } else if web_tag_match(i + 1, close, "/a") {
+                if in_link != 0 {
+                    if cx > link_x0 && link_y0 + 18 < vy + vh {
+                        let lw: u32 = cx - link_x0
+                        Hal.fill_rect(link_x0, link_y0 + 16, lw, 1, th.info_col)
+                        web_record_link(mut os, link_x0, link_y0, lw, 18, link_href_s, link_href_l)
+                    }
+                    in_link = 0
+                }
+            }
+            i = if close < plen { close + 1 } else { plen }
+        } else if ch == 38 { // '&' basic HTML entities (&lt; &gt; &amp;)
+            let out_c: u32 = 38
+            if web_prefix_match(i + 1, plen, "lt;") { out_c = 60; i += 4 }
+            else if web_prefix_match(i + 1, plen, "gt;") { out_c = 62; i += 4 }
+            else if web_prefix_match(i + 1, plen, "amp;") { out_c = 38; i += 5 }
+            else { i += 1 }
+            let sc: u32 = if mode_h1 != 0 { 2 } else { 1 }
+            let fg: u32 = if in_link != 0 { th.info_col } else if mode_h1 != 0 || mode_h2 != 0 { th.accent_hi } else if mode_code != 0 { th.ok_col } else if mode_b != 0 { 0xFFFFFF } else { th.text_main }
+            if cx + 8 * sc > max_x {
+                if in_link != 0 && cx > link_x0 && link_y0 + 18 < vy + vh {
+                    let lw: u32 = cx - link_x0
+                    Hal.fill_rect(link_x0, link_y0 + 16, lw, 1, th.info_col)
+                    web_record_link(mut os, link_x0, link_y0, lw, 18, link_href_s, link_href_l)
+                }
+                cx = vx + 18; cy += if mode_h1 != 0 { 34 } else { 20 }
+                if in_link != 0 { link_x0 = cx; link_y0 = cy }
+            }
+            if cy < max_y {
+                if mode_code != 0 { Hal.fill_rect(cx, cy, 8, 16, th.bg_void) }
+                Hal.draw_char_trans(cx, cy, out_c, fg, sc)
+                cx += 8 * sc
+            }
+        } else if ch == 10 {
+            if cx > vx + 18 {
+                if in_link != 0 && cx > link_x0 && link_y0 + 18 < vy + vh {
+                    let lw: u32 = cx - link_x0
+                    Hal.fill_rect(link_x0, link_y0 + 16, lw, 1, th.info_col)
+                    web_record_link(mut os, link_x0, link_y0, lw, 18, link_href_s, link_href_l)
+                }
+                cx = vx + 18; cy += if mode_h1 != 0 { 34 } else { 20 }
+                if in_link != 0 { link_x0 = cx; link_y0 = cy }
+            }
+            i += 1
+        } else if ch >= 32 && ch <= 126 {
+            let sc: u32 = if mode_h1 != 0 { 2 } else { 1 }
+            let fg: u32 = if in_link != 0 { th.info_col } else if mode_h1 != 0 || mode_h2 != 0 { th.accent_hi } else if mode_code != 0 { th.ok_col } else if mode_b != 0 { 0xFFFFFF } else { th.text_main }
+            if cx + 8 * sc > max_x {
+                if in_link != 0 && cx > link_x0 && link_y0 + 18 < vy + vh {
+                    let lw: u32 = cx - link_x0
+                    Hal.fill_rect(link_x0, link_y0 + 16, lw, 1, th.info_col)
+                    web_record_link(mut os, link_x0, link_y0, lw, 18, link_href_s, link_href_l)
+                }
+                cx = vx + 18; cy += if mode_h1 != 0 { 34 } else { 20 }
+                if in_link != 0 { link_x0 = cx; link_y0 = cy }
+            }
+            if cy < max_y {
+                if mode_code != 0 { Hal.fill_rect(cx, cy, 8, 16, th.bg_void) }
+                Hal.draw_char_trans(cx, cy, ch, fg, sc)
+                cx += 8 * sc
+            }
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+}
+
+fn draw_web_pane(p: Pane, mut os: OsState, th: Theme) needs { Hal } {
+    draw_pane_frame(p, "BloodWeb Browser", "100% Blood HTML Engine", true, th)
+    draw_web_body(p, mut os, th)
 }
 
 // ---- Command Palette Launcher & Lock Screen ----
 
 fn draw_launcher(w: u32, h: u32, sel: u32, th: Theme, draw_backdrop: bool) needs { Hal } {
     let lw: u32 = 380
-    let lh: u32 = 308
+    let lh: u32 = 342
     let lx: u32 = if w > lw { (w - lw) / 2 } else { 16 }
     let ly: u32 = if h > lh { (h - lh) / 2 } else { 54 }
 
@@ -1198,7 +1833,7 @@ fn draw_launcher(w: u32, h: u32, sel: u32, th: Theme, draw_backdrop: bool) needs
     draw_text_trans(lx + 48, ly + 18, "BloodOS Launcher  (Up/Down/Enter)", th.text_main, 1)
     Hal.fill_rect(lx + 12, ly + 48, lw - 24, 1, th.border_dim)
 
-    for i_u64 in 0..7 {
+    for i_u64 in 0..8 {
         let i: u32 = i_u64.to_u32()
         let iy: u32 = ly + 58 + i * 34
         let is_s: bool = (i == sel)
@@ -1207,8 +1842,9 @@ fn draw_launcher(w: u32, h: u32, sel: u32, th: Theme, draw_backdrop: bool) needs
             else if i == 1 { "Workspace 2: File Manager + Editor" }
             else if i == 2 { "Workspace 3: PCI Hardware + MemMap" }
             else if i == 3 { "Workspace 4: Calculator + Clock" }
-            else if i == 4 { "Switch Live Theme" }
-            else if i == 5 { "Lock Screen" }
+            else if i == 4 { "Workspace 5: BloodWeb HTML Browser" }
+            else if i == 5 { "Switch Live Theme" }
+            else if i == 6 { "Lock Screen" }
             else { "Reboot System" }
         draw_text_trans(lx + 26, iy + 6, lbl, if is_s { 0xFFFFFF } else { th.text_main }, 1)
     }
@@ -1227,7 +1863,7 @@ fn draw_lock_screen(w: u32, h: u32, th: Theme) needs { Hal } {
     Hal.draw_rounded_border(bx, by, 380, 220, 18, th.accent)
 
     draw_blood_badge(bx + 166, by + 20, 48, 12, 2, th.accent)
-    let x1: u32 = draw_2digit_trans(bx + 110, by + 84, Hal.rtc_hour(), th.text_main, 4)
+    let x1: u32 = draw_2digit_trans(bx + 110, by + 84, local_hour(), th.text_main, 4)
     Hal.draw_char_trans(x1, by + 84, 58, th.accent, 4)
     let _ = draw_2digit_trans(x1 + 32, by + 84, Hal.rtc_min(), th.text_main, 4)
     draw_text_trans(bx + 66, by + 174, "Press any key or click to unlock", th.text_dim, 1)
@@ -1236,7 +1872,7 @@ fn draw_lock_screen(w: u32, h: u32, th: Theme) needs { Hal } {
 
 // ---- Master Desktop Redraw ----
 
-fn redraw_all(os: OsState, mut t: TermState, c: CalcState, w: u32, h: u32) needs { Hal } {
+fn redraw_all(mut os: OsState, mut t: TermState, c: CalcState, w: u32, h: u32) needs { Hal } {
     let th: Theme = get_theme(os.theme_id)
     Hal.set_cursor_accent(th.accent)
     if os.locked != 0 { draw_lock_screen(w, h, th); return }
@@ -1256,9 +1892,11 @@ fn redraw_all(os: OsState, mut t: TermState, c: CalcState, w: u32, h: u32) needs
     } else if os.ws == 2 {
         if os.layout_full == 0 || os.focus == 0 { draw_pci_pane(p0, os.focus == 0, th) }
         if os.layout_full == 0 || os.focus == 1 { draw_memmap_pane(p1, os.focus == 1, th) }
-    } else {
+    } else if os.ws == 3 {
         if os.layout_full == 0 || os.focus == 0 { draw_calc_pane(p0, os.focus == 0, c, th) }
         if os.layout_full == 0 || os.focus == 1 { draw_clock_pane(p1, os.focus == 1, os, th) }
+    } else {
+        draw_web_pane(p0, mut os, th)
     }
 
     if os.launcher_open != 0 { draw_launcher(w, h, os.launcher_sel, th, true) }
@@ -1267,11 +1905,11 @@ fn redraw_all(os: OsState, mut t: TermState, c: CalcState, w: u32, h: u32) needs
 
 fn execute_launcher_item(idx: u32, mut os: OsState, mut t: TermState, c: CalcState, w: u32, h: u32) needs { Hal } {
     os.launcher_open = 0
-    if idx < 4 { os.ws = idx; os.focus = 0 }
-    else if idx == 4 { os.theme_id = (os.theme_id + 1) % 4 }
-    else if idx == 5 { os.locked = 1 }
+    if idx < 5 { os.ws = idx; os.focus = 0 }
+    else if idx == 5 { os.theme_id = (os.theme_id + 1) % 4 }
+    else if idx == 6 { os.locked = 1 }
     else { Hal.reboot() }
-    redraw_all(os, mut t, c, w, h)
+    redraw_all(mut os, mut t, c, w, h)
 }
 
 fn create_numbered_file(mut os: OsState) -> u32 needs { Hal } {
@@ -1298,12 +1936,48 @@ fn create_numbered_file(mut os: OsState) -> u32 needs { Hal } {
     99
 }
 
+fn hist_push(mut t: TermState) needs { Hal } {
+    if t.cmd_len == 0 { return }
+    let base: u32 = HIST_BASE + t.hist_write * 64
+    let n: u32 = if t.cmd_len > CMD_MAX { CMD_MAX } else { t.cmd_len }
+    Hal.mem_write(base, n)
+    for i in 0..n { Hal.mem_write(base + 1 + i, Hal.mem_read(CMD_BUF + i)) }
+    t.hist_write = (t.hist_write + 1) % HIST_SLOTS
+    if t.hist_count < HIST_SLOTS { t.hist_count += 1 }
+    t.hist_nav = 0
+}
+
+fn term_replace_cmd_from_slot(mut t: TermState, p0: Pane, slot: u32, th: Theme) needs { Hal } {
+    term_erase_cursor(t, p0, th)
+    while (t.cmd_len > 0 && t.col > 11) {
+        t.cmd_len -= 1
+        t.col -= 1
+        Hal.fill_rect(p0.cx + t.col * 9, p0.cy + t.row * 18, 9, 16, th.win_bg)
+    }
+    t.cmd_len = 0
+    if slot < HIST_SLOTS {
+        let base: u32 = HIST_BASE + slot * 64
+        let hlen: u32 = Hal.mem_read(base)
+        let fit: u32 = if t.max_cols > t.col + 2 { t.max_cols - t.col - 2 } else { 0 }
+        let rlen: u32 = if hlen > fit { fit } else { hlen }
+        let clen: u32 = if rlen > CMD_MAX { CMD_MAX } else { rlen }
+        for i in 0..clen {
+            let hc: u32 = Hal.mem_read(base + 1 + i)
+            Hal.mem_write(CMD_BUF + i, hc)
+            term_putc(mut t, p0, hc, th.text_main, th)
+        }
+        t.cmd_len = clen
+    }
+    term_draw_cursor(t, p0, th)
+    Hal.present_rect(p0.x, p0.y, p0.w, p0.h)
+}
+
 @export("blood_kmain")
 pub fn blood_kmain() -> u32 {
     provide { Hal } {
         let w: u32 = Hal.fb_width()
         let h: u32 = Hal.fb_height()
-        serial_print("[BloodOS] Starting BloodOS v0.7.0...\n")
+        serial_print("[BloodOS] Starting BloodOS v0.8.0...\n")
 
         let loaded: u32 = Hal.disk_load()
         if loaded == 0 {
@@ -1318,19 +1992,24 @@ pub fn blood_kmain() -> u32 {
             Hal.mem_write(TELEM_BASE + ti, 45 + ((ti * 17) & 127))
         }
 
+        let first_f: u32 = fs_first_used()
+        let first_sz: u32 = if first_f < FS_MAX_FILES { fs_size(first_f) } else { 0 }
         let os: OsState = OsState {
             ws: 0, focus: 0, layout_full: 0, theme_id: init_tid,
             launcher_open: 0, launcher_sel: 0, locked: 0,
-            active_file: fs_first_used(), next_file_num: 1,
+            active_file: first_f, ed_cursor: first_sz, ed_scroll: 0, next_file_num: 1,
             sw_running: 0, sw_secs: 0, uptime_sec: 0,
-            last_tick_sec: Hal.ticks_ms() / 1000, telem_head: 0, disk_msg: 0
+            last_tick_sec: Hal.ticks_ms() / 1000, telem_head: 0, disk_msg: 0,
+            web_url_len: 0, web_url_focus: 0, web_hist_len: 0, web_hist_idx: 0,
+            web_link_cnt: 0, web_page_len: 0
         }
+        web_navigate_str(mut os, "blood://home")
 
         let p_term: Pane = get_pane(w, h, 0, 0, 0)
         let t: TermState = term_new(p_term)
         let calc: CalcState = CalcState { acc: 0, cur: 0, op: 0, fresh: 1, err: 0 }
 
-        redraw_all(os, mut t, calc, w, h)
+        redraw_all(mut os, mut t, calc, w, h)
 
         while (true) {
             let key: u32 = Hal.poll_key()
@@ -1341,7 +2020,7 @@ pub fn blood_kmain() -> u32 {
             if os.locked != 0 {
                 if key != 0 || clicked != 0 {
                     os.locked = 0
-                    redraw_all(os, mut t, calc, w, h)
+                    redraw_all(mut os, mut t, calc, w, h)
                 } else if moved != 0 {
                     Hal.present_cursor()
                 }
@@ -1365,27 +2044,27 @@ pub fn blood_kmain() -> u32 {
 
                 if os.launcher_open != 0 {
                     let lw: u32 = 380
-                    let lh: u32 = 308
+                    let lh: u32 = 342
                     let lx: u32 = if w > lw { (w - lw) / 2 } else { 16 }
                     let ly: u32 = if h > lh { (h - lh) / 2 } else { 54 }
-                    if mx >= lx + 14 && mx <= lx + lw - 14 && my >= ly + 58 && my < ly + 58 + 7 * 34 {
+                    if mx >= lx + 14 && mx <= lx + lw - 14 && my >= ly + 58 && my < ly + 58 + 8 * 34 {
                         let idx: u32 = (my - (ly + 58)) / 34
-                        if idx < 7 { execute_launcher_item(idx, mut os, mut t, calc, w, h) }
+                        if idx < 8 { execute_launcher_item(idx, mut os, mut t, calc, w, h) }
                     } else {
                         os.launcher_open = 0
-                        redraw_all(os, mut t, calc, w, h)
+                        redraw_all(mut os, mut t, calc, w, h)
                     }
                 } else if my >= 8 && my <= 48 {
                     let bx: u32 = 12
                     let bw: u32 = if w > 24 { w - 24 } else { 300 }
                     if mx >= bx + 6 && mx <= bx + 38 {
                         os.launcher_open = 1; os.launcher_sel = 0
-                        redraw_all(os, mut t, calc, w, h)
-                    } else if mx >= bx + 44 && mx < bx + 44 + 4 * 82 {
-                        let wi: u32 = (mx - (bx + 44)) / 82
-                        if wi < 4 && wi != os.ws {
-                            os.ws = wi; os.focus = 0
-                            redraw_all(os, mut t, calc, w, h)
+                        redraw_all(mut os, mut t, calc, w, h)
+                    } else if mx >= bx + 42 && mx < bx + 42 + 5 * 68 {
+                        let wi: u32 = (mx - (bx + 42)) / 68
+                        if wi < 5 && wi != os.ws {
+                            os.ws = wi; os.focus = 0; os.web_url_focus = 0
+                            redraw_all(mut os, mut t, calc, w, h)
                         }
                     } else if bw > 720 {
                         let rx: u32 = bx + bw - 8
@@ -1398,12 +2077,12 @@ pub fn blood_kmain() -> u32 {
                         } else if mx >= rx - 110 && mx <= rx - 54 {
                             Hal.reboot()
                         } else if mx >= rx - 158 && mx <= rx - 114 {
-                            os.locked = 1; redraw_all(os, mut t, calc, w, h)
+                            os.locked = 1; redraw_all(mut os, mut t, calc, w, h)
                         } else if mx >= rx - 242 && mx <= rx - 162 {
-                            os.theme_id = (os.theme_id + 1) % 4; redraw_all(os, mut t, calc, w, h)
+                            os.theme_id = (os.theme_id + 1) % 4; redraw_all(mut os, mut t, calc, w, h)
                         } else if mx >= rx - 290 && mx <= rx - 246 {
                             os.layout_full = if os.layout_full == 0 { 1 } else { 0 }
-                            redraw_all(os, mut t, calc, w, h)
+                            redraw_all(mut os, mut t, calc, w, h)
                         } else if mx >= rx - 326 && mx <= rx - 294 {
                             Hal.set_keymap(if Hal.get_keymap() != 0 { 0 } else { 1 })
                             Hal.restore_wallpaper_rect(0, 0, w, 54)
@@ -1414,7 +2093,7 @@ pub fn blood_kmain() -> u32 {
                 } else {
                     let p0: Pane = get_pane(w, h, os.ws, 0, os.layout_full)
                     let p1: Pane = get_pane(w, h, os.ws, 1, os.layout_full)
-                    if os.layout_full == 0 {
+                    if os.layout_full == 0 && os.ws != 4 {
                         if mx >= p0.x && mx <= p0.x + p0.w && my >= p0.y && my <= p0.y + p0.h && os.focus != 0 {
                             os.focus = 0; redraw_focus_borders(os, w, h)
                         } else if mx >= p1.x && mx <= p1.x + p1.w && my >= p1.y && my <= p1.y + p1.h && os.focus != 1 {
@@ -1427,14 +2106,16 @@ pub fn blood_kmain() -> u32 {
                         if my >= p0.cy && my <= p0.cy + 26 {
                             if mx >= p0.cx && mx <= p0.cx + 66 {
                                 let nid: u32 = create_numbered_file(mut os)
-                                if nid < FS_MAX_FILES { os.active_file = nid; os.focus = 1; os.disk_msg = 0 }
-                                redraw_all(os, mut t, calc, w, h)
+                                if nid < FS_MAX_FILES { os.active_file = nid; os.ed_cursor = 0; os.ed_scroll = 0; os.focus = 1; os.disk_msg = 0 }
+                                redraw_all(mut os, mut t, calc, w, h)
                             } else if mx >= p0.cx + 72 && mx <= p0.cx + 118 {
                                 if os.active_file < FS_MAX_FILES {
                                     fs_delete(os.active_file)
                                     os.active_file = fs_first_used()
+                                    os.ed_cursor = if os.active_file < FS_MAX_FILES { fs_size(os.active_file) } else { 0 }
+                                    os.ed_scroll = 0
                                     os.disk_msg = 0
-                                    redraw_all(os, mut t, calc, w, h)
+                                    redraw_all(mut os, mut t, calc, w, h)
                                 }
                             } else if mx >= p0.cx + 124 && mx <= p0.cx + 178 {
                                 os.disk_msg = if Hal.disk_save(os.theme_id) != 0 { 1 } else { 2 }
@@ -1454,13 +2135,16 @@ pub fn blood_kmain() -> u32 {
                                     if fs_used(id) != 0 {
                                         if seen == row_clicked {
                                             os.active_file = id
+                                            os.ed_cursor = fs_size(id)
+                                            os.ed_scroll = 0
+                                            ed_ensure_visible(mut os, p1)
                                             os.focus = 1
                                             draw_fm_body(p0, os, th)
                                             if os.layout_full == 0 {
                                                 draw_editor_body(p1, os, th)
                                                 redraw_focus_borders(os, w, h)
                                             } else {
-                                                redraw_all(os, mut t, calc, w, h)
+                                                redraw_all(mut os, mut t, calc, w, h)
                                             }
                                         }
                                         seen += 1
@@ -1504,19 +2188,116 @@ pub fn blood_kmain() -> u32 {
                         }
                     }
 
-                    // Stopwatch buttons (Workspace 3 right)
-                    if os.ws == 3 && (os.layout_full == 0 || os.focus == 1) && p1.ch >= 278 {
-                        let sy: u32 = p1.cy + 150
-                        if my >= sy + 94 && my <= sy + 118 {
-                            if mx >= p1.cx + 24 && mx <= p1.cx + 120 {
-                                os.sw_running = if os.sw_running == 0 { 1 } else { 0 }
+                    // Clock Timezone & Stopwatch buttons (Workspace 3 right)
+                    if os.ws == 3 && (os.layout_full == 0 || os.focus == 1) {
+                        if my >= p1.cy + 104 && my <= p1.cy + 128 {
+                            let tz_now: u32 = Hal.get_tz()
+                            if mx >= p1.cx + 24 && mx <= p1.cx + 54 && tz_now > 0 {
+                                Hal.set_tz(tz_now - 1)
+                                Hal.restore_wallpaper_rect(0, 0, w, 54)
+                                draw_waybar(w, os, th)
+                                Hal.present_rect(0, 0, w, 54)
                                 draw_clock_body(p1, os, th)
                                 Hal.present_rect(p1.cx, p1.cy, p1.cw, p1.ch)
-                            } else if mx >= p1.cx + 132 && mx <= p1.cx + 212 {
-                                os.sw_running = 0; os.sw_secs = 0
+                            } else if mx >= p1.cx + 138 && mx <= p1.cx + 168 && tz_now < 26 {
+                                Hal.set_tz(tz_now + 1)
+                                Hal.restore_wallpaper_rect(0, 0, w, 54)
+                                draw_waybar(w, os, th)
+                                Hal.present_rect(0, 0, w, 54)
                                 draw_clock_body(p1, os, th)
                                 Hal.present_rect(p1.cx, p1.cy, p1.cw, p1.ch)
                             }
+                        }
+                        if p1.ch >= 282 {
+                            let sy: u32 = p1.cy + 154
+                            if my >= sy + 94 && my <= sy + 118 {
+                                if mx >= p1.cx + 24 && mx <= p1.cx + 120 {
+                                    os.sw_running = if os.sw_running == 0 { 1 } else { 0 }
+                                    draw_clock_body(p1, os, th)
+                                    Hal.present_rect(p1.cx, p1.cy, p1.cw, p1.ch)
+                                } else if mx >= p1.cx + 132 && mx <= p1.cx + 212 {
+                                    os.sw_running = 0; os.sw_secs = 0
+                                    draw_clock_body(p1, os, th)
+                                    Hal.present_rect(p1.cx, p1.cy, p1.cw, p1.ch)
+                                }
+                            }
+                        }
+                    }
+
+                    // BloodWeb Browser clicks (Workspace 4)
+                    if os.ws == 4 {
+                        let ty: u32 = p0.cy
+                        let url_x: u32 = p0.cx + 126
+                        let url_w: u32 = if p0.cw > 186 { p0.cw - 180 } else { 120 }
+                        let go_x: u32 = url_x + url_w + 6
+                        let by: u32 = ty + 34
+                        let redrawn: bool = false
+
+                        if my >= ty && my <= ty + 28 {
+                            if mx >= p0.cx && mx <= p0.cx + 30 {
+                                if os.web_hist_idx > 0 {
+                                    web_hist_restore(mut os, os.web_hist_idx - 1)
+                                    web_load_current(mut os)
+                                    os.web_url_focus = 0
+                                    redrawn = true
+                                }
+                            } else if mx >= p0.cx + 34 && mx <= p0.cx + 64 {
+                                if os.web_hist_idx + 1 < os.web_hist_len {
+                                    web_hist_restore(mut os, os.web_hist_idx + 1)
+                                    web_load_current(mut os)
+                                    os.web_url_focus = 0
+                                    redrawn = true
+                                }
+                            } else if mx >= p0.cx + 68 && mx <= p0.cx + 120 {
+                                web_navigate_str(mut os, "blood://home")
+                                os.web_url_focus = 0
+                                redrawn = true
+                            } else if mx >= url_x && mx <= url_x + url_w {
+                                os.web_url_focus = 1
+                                redrawn = true
+                            } else if mx >= go_x && mx <= go_x + 46 {
+                                os.web_url_focus = 0
+                                web_hist_push(mut os)
+                                web_load_current(mut os)
+                                redrawn = true
+                            }
+                        } else if my >= by && my <= by + 22 && mx >= p0.cx && mx < p0.cx + 5 * 92 {
+                            let bi: u32 = (mx - p0.cx) / 92
+                            if bi == 0 { web_navigate_str(mut os, "blood://home") }
+                            else if bi == 1 { web_navigate_str(mut os, "blood://docs") }
+                            else if bi == 2 { web_navigate_str(mut os, "blood://sys") }
+                            else if bi == 3 { web_navigate_str(mut os, "blood://files") }
+                            else { web_navigate_str(mut os, "file://index.html") }
+                            os.web_url_focus = 0
+                            redrawn = true
+                        } else {
+                            // Check clickable HTML <a href="..."> links
+                            if os.web_url_focus != 0 { os.web_url_focus = 0; redrawn = true }
+                            let hit: u32 = 99
+                            for li in 0..os.web_link_cnt {
+                                let base: u32 = WEB_LINKS_BASE + li * 64
+                                let lx: u32 = Hal.mem_read(base + 0) | (Hal.mem_read(base + 1) << 8)
+                                let ly: u32 = Hal.mem_read(base + 2) | (Hal.mem_read(base + 3) << 8)
+                                let lw: u32 = Hal.mem_read(base + 4) | (Hal.mem_read(base + 5) << 8)
+                                let lh: u32 = Hal.mem_read(base + 6) | (Hal.mem_read(base + 7) << 8)
+                                if mx >= lx && mx <= lx + lw && my >= ly && my <= ly + lh {
+                                    hit = li
+                                }
+                            }
+                            if hit < os.web_link_cnt {
+                                let base: u32 = WEB_LINKS_BASE + hit * 64
+                                let ulen: u32 = Hal.mem_read(base + 8)
+                                let clen: u32 = if ulen > WEB_URL_MAX { WEB_URL_MAX } else { ulen }
+                                for ui in 0..clen { Hal.mem_write(WEB_URL_BUF + ui, Hal.mem_read(base + 9 + ui)) }
+                                os.web_url_len = clen
+                                web_hist_push(mut os)
+                                web_load_current(mut os)
+                                redrawn = true
+                            }
+                        }
+                        if redrawn {
+                            draw_web_body(p0, mut os, th)
+                            Hal.present_rect(p0.cx, p0.cy, p0.cw, p0.ch)
                         }
                     }
                 }
@@ -1525,33 +2306,49 @@ pub fn blood_kmain() -> u32 {
             if key != 0 {
                 if os.launcher_open != 0 {
                     let lw: u32 = 380
-                    let lh: u32 = 308
+                    let lh: u32 = 342
                     let lx: u32 = if w > lw { (w - lw) / 2 } else { 16 }
                     let ly: u32 = if h > lh { (h - lh) / 2 } else { 54 }
-                    if key == 27 || key == KEY_F7 {
-                        os.launcher_open = 0; redraw_all(os, mut t, calc, w, h)
+                    if key == 27 || key == KEY_F8 {
+                        os.launcher_open = 0; redraw_all(mut os, mut t, calc, w, h)
                     } else if key == KEY_UP {
-                        os.launcher_sel = if os.launcher_sel == 0 { 6 } else { os.launcher_sel - 1 }
+                        os.launcher_sel = if os.launcher_sel == 0 { 7 } else { os.launcher_sel - 1 }
                         draw_launcher(w, h, os.launcher_sel, th, false)
                         Hal.present_rect(lx, ly, lw, lh)
                     } else if key == KEY_DOWN {
-                        os.launcher_sel = (os.launcher_sel + 1) % 7
+                        os.launcher_sel = (os.launcher_sel + 1) % 8
                         draw_launcher(w, h, os.launcher_sel, th, false)
                         Hal.present_rect(lx, ly, lw, lh)
                     } else if key == 10 {
                         execute_launcher_item(os.launcher_sel, mut os, mut t, calc, w, h)
                     }
-                } else if key >= KEY_F1 && key <= KEY_F4 {
+                } else if key >= KEY_F1 && key <= KEY_F5 {
                     let target: u32 = key - KEY_F1
-                    if target != os.ws { os.ws = target; os.focus = 0; redraw_all(os, mut t, calc, w, h) }
-                } else if key == KEY_F5 {
-                    os.focus = if os.focus == 0 { 1 } else { 0 }
-                    if os.layout_full == 0 { redraw_focus_borders(os, w, h) } else { redraw_all(os, mut t, calc, w, h) }
+                    if target != os.ws { os.ws = target; os.focus = 0; os.web_url_focus = 0; redraw_all(mut os, mut t, calc, w, h) }
                 } else if key == KEY_F6 {
-                    os.layout_full = if os.layout_full == 0 { 1 } else { 0 }
-                    redraw_all(os, mut t, calc, w, h)
+                    if os.ws != 4 {
+                        os.focus = if os.focus == 0 { 1 } else { 0 }
+                        if os.layout_full == 0 { redraw_focus_borders(os, w, h) } else { redraw_all(mut os, mut t, calc, w, h) }
+                    }
                 } else if key == KEY_F7 {
-                    os.launcher_open = 1; os.launcher_sel = 0; redraw_all(os, mut t, calc, w, h)
+                    os.layout_full = if os.layout_full == 0 { 1 } else { 0 }
+                    redraw_all(mut os, mut t, calc, w, h)
+                } else if key == KEY_F8 {
+                    os.launcher_open = 1; os.launcher_sel = 0; redraw_all(mut os, mut t, calc, w, h)
+                } else if key == KEY_CTRL_S {
+                    os.disk_msg = if Hal.disk_save(os.theme_id) != 0 { 1 } else { 2 }
+                    if os.ws == 1 {
+                        let p0: Pane = get_pane(w, h, 1, 0, os.layout_full)
+                        let p1: Pane = get_pane(w, h, 1, 1, os.layout_full)
+                        if os.layout_full == 0 || os.focus == 1 {
+                            draw_editor_body(p1, os, th)
+                            Hal.present_rect(p1.cx, p1.cy, p1.cw, 30)
+                        }
+                        if os.layout_full == 0 || os.focus == 0 {
+                            draw_fm_body(p0, os, th)
+                            Hal.present_rect(p0.cx, p0.cy, p0.cw, 30)
+                        }
+                    }
                 } else if os.ws == 0 && os.focus == 0 {
                     let p0: Pane = get_pane(w, h, 0, 0, os.layout_full)
                     if key == 10 {
@@ -1559,11 +2356,9 @@ pub fn blood_kmain() -> u32 {
                         term_newline(mut t, p0, th)
                         let need_prompt: bool = true
 
-                        // Save to command history
-                        if t.cmd_len > 0 {
-                            for hi in 0..t.cmd_len { Hal.mem_write(CMD_HIST + hi, Hal.mem_read(CMD_BUF + hi)) }
-                            t.hist_len = t.cmd_len
-                        }
+                        // Save to 8-slot command history
+                        hist_push(mut t)
+                        t.hist_nav = 0
 
                         // Parse first token & trimmed argument
                         let sp: u32 = 0
@@ -1577,11 +2372,11 @@ pub fn blood_kmain() -> u32 {
                         if t.cmd_len == 0 {
                             // no-op
                         } else if cmd_eq(sp, "help") {
-                            term_println(mut t, p0, "BloodOS Shell Commands:", th.accent_hi, th)
-                            term_println(mut t, p0, "  ls | cat <f> | touch <f> | rm <f> | edit <f> | hexdump <f>", th.text_main, th)
-                            term_println(mut t, p0, "  cp <a> <b> | mv <a> <b> | write <f> <txt> | echo <txt>", th.text_main, th)
-                            term_println(mut t, p0, "  save | load | lspci | mem | neofetch | uname | uptime | date", th.text_main, th)
-                            term_println(mut t, p0, "  keymap | theme | lock | clear | reboot | halt | panic", th.text_main, th)
+                            term_println(mut t, p0, "BloodOS v0.8.0 Shell Commands:", th.accent_hi, th)
+                            term_println(mut t, p0, "  ls | cat | wc | stat | head | tail | grep <p> <f>", th.text_main, th)
+                            term_println(mut t, p0, "  touch | rm | edit | cp | mv | write | echo | hexdump", th.text_main, th)
+                            term_println(mut t, p0, "  open <url> | tz <+N> | save | load | lspci | mem", th.text_main, th)
+                            term_println(mut t, p0, "  neofetch | uname | uptime | date | keymap | theme | reboot", th.text_main, th)
                         } else if cmd_eq(sp, "save") {
                             if Hal.disk_save(os.theme_id) != 0 {
                                 term_print(mut t, p0, "Saved BloodFS + settings to ", th.ok_col, th)
@@ -1594,13 +2389,178 @@ pub fn blood_kmain() -> u32 {
                         } else if cmd_eq(sp, "load") {
                             if Hal.disk_load() != 0 {
                                 os.active_file = fs_first_used()
+                                os.ed_cursor = if os.active_file < FS_MAX_FILES { fs_size(os.active_file) } else { 0 }
+                                os.ed_scroll = 0
                                 os.theme_id = Hal.disk_saved_theme()
                                 os.disk_msg = 0
-                                redraw_all(os, mut t, calc, w, h)
+                                redraw_all(mut os, mut t, calc, w, h)
                                 need_prompt = false
                             } else {
                                 term_println(mut t, p0, "No saved BloodFS image on disk.", th.warn_col, th)
                             }
+                        } else if cmd_eq(sp, "wc") {
+                            let fid: u32 = fs_find_from_cmd(arg_start, arg_len)
+                            if fid >= FS_MAX_FILES {
+                                term_println(mut t, p0, "wc: file not found", th.accent_hi, th)
+                            } else {
+                                let sz: u32 = fs_size(fid)
+                                let lines: u32 = 0
+                                let words: u32 = 0
+                                let in_w: bool = false
+                                for ci in 0..sz {
+                                    let ch: u32 = fs_data_read(fid, ci)
+                                    if ch == 10 { lines += 1 }
+                                    if ch == 32 || ch == 10 || ch == 9 { in_w = false }
+                                    else if !in_w { words += 1; in_w = true }
+                                }
+                                if sz > 0 && fs_data_read(fid, sz - 1) != 10 { lines += 1 }
+                                term_print(mut t, p0, "lines=", th.text_dim, th)
+                                term_print_u64(mut t, p0, lines.to_u64(), th.ok_col, th)
+                                term_print(mut t, p0, "  words=", th.text_dim, th)
+                                term_print_u64(mut t, p0, words.to_u64(), th.accent_hi, th)
+                                term_print(mut t, p0, "  bytes=", th.text_dim, th)
+                                term_print_u64(mut t, p0, sz.to_u64(), th.text_main, th)
+                                term_newline(mut t, p0, th)
+                            }
+                        } else if cmd_eq(sp, "stat") {
+                            let fid: u32 = fs_find_from_cmd(arg_start, arg_len)
+                            if fid >= FS_MAX_FILES {
+                                term_println(mut t, p0, "stat: file not found", th.accent_hi, th)
+                            } else {
+                                let sz: u32 = fs_size(fid)
+                                term_print(mut t, p0, "Inode #", th.text_dim, th)
+                                term_print_u64(mut t, p0, fid.to_u64(), th.accent_hi, th)
+                                term_print(mut t, p0, " | Size: ", th.text_dim, th)
+                                term_print_u64(mut t, p0, sz.to_u64(), th.ok_col, th)
+                                term_print(mut t, p0, "/2048 B | Disk: ", th.text_dim, th)
+                                term_println(mut t, p0, disk_mode_short(Hal.disk_present()), th.text_main, th)
+                            }
+                        } else if cmd_eq(sp, "head") {
+                            let fid: u32 = fs_find_from_cmd(arg_start, arg_len)
+                            if fid >= FS_MAX_FILES {
+                                term_println(mut t, p0, "head: file not found", th.accent_hi, th)
+                            } else {
+                                let sz: u32 = fs_size(fid)
+                                let shown: u32 = 0
+                                let ci: u32 = 0
+                                while (ci < sz && shown < 8) {
+                                    let ch: u32 = fs_data_read(fid, ci)
+                                    term_putc(mut t, p0, ch, th.text_main, th)
+                                    if ch == 10 { shown += 1 }
+                                    ci += 1
+                                }
+                                if t.col != 0 { term_newline(mut t, p0, th) }
+                            }
+                        } else if cmd_eq(sp, "tail") {
+                            let fid: u32 = fs_find_from_cmd(arg_start, arg_len)
+                            if fid >= FS_MAX_FILES {
+                                term_println(mut t, p0, "tail: file not found", th.accent_hi, th)
+                            } else {
+                                let sz: u32 = fs_size(fid)
+                                let total_ln: u32 = 1
+                                for ci in 0..sz { if fs_data_read(fid, ci) == 10 { total_ln += 1 } }
+                                let skip: u32 = if total_ln > 8 { total_ln - 8 } else { 0 }
+                                let cur_ln: u32 = 0
+                                for ci in 0..sz {
+                                    let ch: u32 = fs_data_read(fid, ci)
+                                    if cur_ln >= skip { term_putc(mut t, p0, ch, th.text_main, th) }
+                                    if ch == 10 { cur_ln += 1 }
+                                }
+                                if t.col != 0 { term_newline(mut t, p0, th) }
+                            }
+                        } else if cmd_eq(sp, "grep") {
+                            let s2: u32 = arg_start
+                            while (s2 < arg_end && Hal.mem_read(CMD_BUF + s2) != 32) { s2 += 1 }
+                            let pat_len: u32 = s2 - arg_start
+                            let f_s: u32 = s2
+                            while (f_s < arg_end && Hal.mem_read(CMD_BUF + f_s) == 32) { f_s += 1 }
+                            let f_len: u32 = arg_end - f_s
+                            if pat_len == 0 || f_len == 0 {
+                                term_println(mut t, p0, "usage: grep <pattern> <file>", th.warn_col, th)
+                            } else {
+                                let fid: u32 = fs_find_from_cmd(f_s, f_len)
+                                if fid >= FS_MAX_FILES {
+                                    term_println(mut t, p0, "grep: file not found", th.accent_hi, th)
+                                } else {
+                                    let sz: u32 = fs_size(fid)
+                                    let ls: u32 = 0
+                                    let lnum: u32 = 1
+                                    let hits: u32 = 0
+                                    while (ls < sz) {
+                                        let le: u32 = ls
+                                        while (le < sz && fs_data_read(fid, le) != 10) { le += 1 }
+                                        let matched: bool = false
+                                        if le >= ls + pat_len {
+                                            let p_pos: u32 = ls
+                                            while (p_pos + pat_len <= le && !matched) {
+                                                let ok: bool = true
+                                                for k in 0..pat_len {
+                                                    if fs_data_read(fid, p_pos + k) != Hal.mem_read(CMD_BUF + arg_start + k) { ok = false }
+                                                }
+                                                if ok { matched = true }
+                                                p_pos += 1
+                                            }
+                                        }
+                                        if matched {
+                                            hits += 1
+                                            term_print(mut t, p0, "L", th.accent_hi, th)
+                                            term_print_u64(mut t, p0, lnum.to_u64(), th.accent_hi, th)
+                                            term_print(mut t, p0, ": ", th.text_dim, th)
+                                            for k in ls..le { term_putc(mut t, p0, fs_data_read(fid, k), th.text_main, th) }
+                                            term_newline(mut t, p0, th)
+                                        }
+                                        ls = if le < sz { le + 1 } else { sz }
+                                        lnum += 1
+                                    }
+                                    if hits == 0 { term_println(mut t, p0, "(no matches)", th.text_dim, th) }
+                                }
+                            }
+                        } else if cmd_eq(sp, "tz") {
+                            if arg_len == 0 {
+                                let enc: u32 = Hal.get_tz()
+                                term_print(mut t, p0, "Timezone: UTC", th.text_dim, th)
+                                if enc >= 12 {
+                                    term_putc(mut t, p0, 43, th.ok_col, th)
+                                    term_print_u64(mut t, p0, (enc - 12).to_u64(), th.ok_col, th)
+                                } else {
+                                    term_putc(mut t, p0, 45, th.ok_col, th)
+                                    term_print_u64(mut t, p0, (12 - enc).to_u64(), th.ok_col, th)
+                                }
+                                term_newline(mut t, p0, th)
+                            } else {
+                                let neg: bool = (Hal.mem_read(CMD_BUF + arg_start) == 45)
+                                let idx: u32 = if neg || Hal.mem_read(CMD_BUF + arg_start) == 43 { arg_start + 1 } else { arg_start }
+                                let mag: u32 = 0
+                                let ok: bool = (idx < arg_end)
+                                while (idx < arg_end) {
+                                    let d: u32 = Hal.mem_read(CMD_BUF + idx)
+                                    if d >= 48 && d <= 57 && mag <= 14 { mag = mag * 10 + (d - 48) } else { ok = false }
+                                    idx += 1
+                                }
+                                if !ok || (neg && mag > 12) || (!neg && mag > 14) {
+                                    term_println(mut t, p0, "usage: tz <-12..+14>", th.warn_col, th)
+                                } else {
+                                    let enc: u32 = if neg { 12 - mag } else { 12 + mag }
+                                    Hal.set_tz(enc)
+                                    Hal.restore_wallpaper_rect(0, 0, w, 54)
+                                    draw_waybar(w, os, th)
+                                    Hal.present_rect(0, 0, w, 54)
+                                    term_println(mut t, p0, "Timezone updated (run 'save' to persist).", th.ok_col, th)
+                                }
+                            }
+                        } else if cmd_eq(sp, "open") {
+                            if arg_len == 0 {
+                                web_navigate_str(mut os, "blood://home")
+                            } else {
+                                let clen: u32 = if arg_len > WEB_URL_MAX { WEB_URL_MAX } else { arg_len }
+                                for ui in 0..clen { Hal.mem_write(WEB_URL_BUF + ui, Hal.mem_read(CMD_BUF + arg_start + ui)) }
+                                os.web_url_len = clen
+                                web_hist_push(mut os)
+                                web_load_current(mut os)
+                            }
+                            os.ws = 4; os.focus = 0; os.web_url_focus = 0
+                            redraw_all(mut os, mut t, calc, w, h)
+                            need_prompt = false
                         } else if cmd_eq(sp, "echo") {
                             for ci in 0..arg_len { term_putc(mut t, p0, Hal.mem_read(CMD_BUF + arg_start + ci), th.text_main, th) }
                             term_newline(mut t, p0, th)
@@ -1621,6 +2581,7 @@ pub fn blood_kmain() -> u32 {
                                     fs_set_size(fid, txt_len)
                                     os.disk_msg = 0
                                     if os.active_file >= FS_MAX_FILES { os.active_file = fid }
+                                    if os.active_file == fid { os.ed_cursor = txt_len; os.ed_scroll = 0 }
                                     term_println(mut t, p0, "written.", th.ok_col, th)
                                 } else {
                                     term_println(mut t, p0, "BloodFS full (16 files max).", th.accent_hi, th)
@@ -1759,7 +2720,11 @@ pub fn blood_kmain() -> u32 {
                                 term_println(mut t, p0, "rm: file not found", th.accent_hi, th)
                             } else {
                                 fs_delete(fid)
-                                if os.active_file == fid { os.active_file = fs_first_used() }
+                                if os.active_file == fid {
+                                    os.active_file = fs_first_used()
+                                    os.ed_cursor = if os.active_file < FS_MAX_FILES { fs_size(os.active_file) } else { 0 }
+                                    os.ed_scroll = 0
+                                }
                                 term_println(mut t, p0, "deleted.", th.ok_col, th)
                             }
                         } else if cmd_eq(sp, "edit") {
@@ -1769,8 +2734,12 @@ pub fn blood_kmain() -> u32 {
                                 let fid: u32 = fs_find_from_cmd(arg_start, arg_len)
                                 if fid >= FS_MAX_FILES { fid = fs_create_from_cmd(arg_start, arg_len) }
                                 if fid < FS_MAX_FILES {
-                                    os.active_file = fid; os.ws = 1; os.focus = 1
-                                    redraw_all(os, mut t, calc, w, h)
+                                    os.active_file = fid
+                                    os.ed_cursor = fs_size(fid)
+                                    os.ed_scroll = 0
+                                    ed_ensure_visible(mut os, get_pane(w, h, 1, 1, os.layout_full))
+                                    os.ws = 1; os.focus = 1
+                                    redraw_all(mut os, mut t, calc, w, h)
                                     need_prompt = false
                                 } else {
                                     term_println(mut t, p0, "BloodFS full (16 files max).", th.accent_hi, th)
@@ -1805,7 +2774,7 @@ pub fn blood_kmain() -> u32 {
                         } else if cmd_eq(sp, "neofetch") || cmd_eq(sp, "info") {
                             term_neofetch(mut t, p0, w, h, os, th)
                         } else if cmd_eq(sp, "uname") {
-                            term_println(mut t, p0, "BloodOS 0.7.0 x86_64 Blood-0.0.28 AHCI+PIC+BloodFS", th.text_main, th)
+                            term_println(mut t, p0, "BloodOS 0.8.0 x86_64 Blood-0.0.28 AHCI+BloodWeb", th.text_main, th)
                         } else if cmd_eq(sp, "uptime") {
                             term_print(mut t, p0, "up ", th.text_dim, th)
                             term_print_u64(mut t, p0, os.uptime_sec.to_u64(), th.ok_col, th)
@@ -1819,10 +2788,10 @@ pub fn blood_kmain() -> u32 {
                             term_newline(mut t, p0, th)
                         } else if cmd_eq(sp, "theme") {
                             os.theme_id = (os.theme_id + 1) % 4
-                            redraw_all(os, mut t, calc, w, h)
+                            redraw_all(mut os, mut t, calc, w, h)
                             need_prompt = false
                         } else if cmd_eq(sp, "lock") {
-                            os.locked = 1; redraw_all(os, mut t, calc, w, h); need_prompt = false
+                            os.locked = 1; redraw_all(mut os, mut t, calc, w, h); need_prompt = false
                         } else if cmd_eq(sp, "clear") {
                             term_clear_body(mut t, p0, th)
                         } else if cmd_eq(sp, "reboot") {
@@ -1852,22 +2821,27 @@ pub fn blood_kmain() -> u32 {
                                 }
                             }
                         }
+                    } else if key == KEY_CTRL_C {
+                        term_erase_cursor(t, p0, th)
+                        term_println(mut t, p0, "^C", th.accent_hi, th)
+                        t.cmd_len = 0
+                        t.hist_nav = 0
+                        term_prompt(mut t, p0, th)
+                        Hal.present_rect(p0.x, p0.y, p0.w, p0.h)
                     } else if key == KEY_UP {
-                        // Recall previous command from history (clamped to current pane width)
-                        if t.hist_len > 0 && t.cmd_len == 0 {
-                            let fit: u32 = if t.max_cols > t.col + 2 { t.max_cols - t.col - 2 } else { 0 }
-                            let rlen: u32 = if t.hist_len > fit { fit } else { t.hist_len }
-                            if rlen > 0 {
-                                term_erase_cursor(t, p0, th)
-                                for hi in 0..rlen {
-                                    let hc: u32 = Hal.mem_read(CMD_HIST + hi)
-                                    Hal.mem_write(CMD_BUF + hi, hc)
-                                    term_putc(mut t, p0, hc, th.text_main, th)
-                                }
-                                t.cmd_len = rlen
-                                term_draw_cursor(t, p0, th)
-                                Hal.present_rect(p0.x, p0.y, p0.w, p0.h)
-                            }
+                        if t.hist_count > 0 && t.hist_nav < t.hist_count {
+                            t.hist_nav += 1
+                            let slot: u32 = (t.hist_write + HIST_SLOTS - t.hist_nav) % HIST_SLOTS
+                            term_replace_cmd_from_slot(mut t, p0, slot, th)
+                        }
+                    } else if key == KEY_DOWN {
+                        if t.hist_nav > 1 {
+                            t.hist_nav -= 1
+                            let slot: u32 = (t.hist_write + HIST_SLOTS - t.hist_nav) % HIST_SLOTS
+                            term_replace_cmd_from_slot(mut t, p0, slot, th)
+                        } else if t.hist_nav == 1 {
+                            t.hist_nav = 0
+                            term_replace_cmd_from_slot(mut t, p0, 99, th)
                         }
                     } else if key == 8 {
                         if t.cmd_len > 0 && t.col > 11 {
@@ -1896,23 +2870,62 @@ pub fn blood_kmain() -> u32 {
                     let fid: u32 = os.active_file
                     if fid < FS_MAX_FILES && fs_used(fid) != 0 {
                         let sz: u32 = fs_size(fid)
+                        if os.ed_cursor > sz { os.ed_cursor = sz }
                         let changed: bool = false
-                        if key == 8 {
-                            if sz > 0 { fs_set_size(fid, sz - 1); changed = true }
+                        let moved_cur: bool = false
+                        if key == KEY_LEFT {
+                            if os.ed_cursor > 0 { os.ed_cursor -= 1; moved_cur = true }
+                        } else if key == KEY_RIGHT {
+                            if os.ed_cursor < sz { os.ed_cursor += 1; moved_cur = true }
+                        } else if key == KEY_UP {
+                            os.ed_cursor = ed_move_up(fid, os.ed_cursor); moved_cur = true
+                        } else if key == KEY_DOWN {
+                            os.ed_cursor = ed_move_down(fid, os.ed_cursor); moved_cur = true
+                        } else if key == 8 {
+                            if ed_backspace(fid, mut os) { changed = true }
                         } else if key == 10 || (key >= 32 && key <= 126) {
-                            if sz < FS_FILE_CAP {
-                                fs_data_write(fid, sz, key)
-                                fs_set_size(fid, sz + 1)
-                                changed = true
-                            }
+                            if ed_insert_char(fid, mut os, key) { changed = true }
                         }
-                        if changed {
-                            os.disk_msg = 0
+                        if changed || moved_cur {
+                            ed_ensure_visible(mut os, p1)
+                            if changed { os.disk_msg = 0 }
                             draw_editor_body(p1, os, th)
                             Hal.present_rect(p1.cx, p1.cy, p1.cw, p1.ch)
-                            if os.layout_full == 0 {
+                            if changed && os.layout_full == 0 {
                                 draw_fm_body(p0, os, th)
                                 Hal.present_rect(p0.cx, p0.cy, p0.cw, p0.ch)
+                            }
+                        }
+                    }
+                } else if os.ws == 4 {
+                    let p0: Pane = get_pane(w, h, 4, 0, os.layout_full)
+                    if key == KEY_CTRL_L {
+                        os.web_url_focus = 1
+                        draw_web_body(p0, mut os, th)
+                        Hal.present_rect(p0.cx, p0.cy, p0.cw, 34)
+                    } else if os.web_url_focus != 0 {
+                        if key == 10 {
+                            os.web_url_focus = 0
+                            web_hist_push(mut os)
+                            web_load_current(mut os)
+                            draw_web_body(p0, mut os, th)
+                            Hal.present_rect(p0.cx, p0.cy, p0.cw, p0.ch)
+                        } else if key == 27 {
+                            os.web_url_focus = 0
+                            draw_web_body(p0, mut os, th)
+                            Hal.present_rect(p0.cx, p0.cy, p0.cw, 34)
+                        } else if key == 8 {
+                            if os.web_url_len > 0 {
+                                os.web_url_len -= 1
+                                draw_web_body(p0, mut os, th)
+                                Hal.present_rect(p0.cx, p0.cy, p0.cw, 34)
+                            }
+                        } else if key >= 32 && key <= 126 {
+                            if os.web_url_len < WEB_URL_MAX {
+                                Hal.mem_write(WEB_URL_BUF + os.web_url_len, key)
+                                os.web_url_len += 1
+                                draw_web_body(p0, mut os, th)
+                                Hal.present_rect(p0.cx, p0.cy, p0.cw, 34)
                             }
                         }
                     }
