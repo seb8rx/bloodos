@@ -1629,6 +1629,7 @@ uint32_t hal_launch_browser(uint32_t url_off, uint32_t url_len) {
         setenv("SEATD_SOCK", "/run/seatd.sock", 0);
         setenv("WLR_RENDERER", "pixman", 1);
         setenv("GDK_BACKEND", "wayland", 1);
+        setenv("MOZ_ENABLE_WAYLAND", "1", 1);
         setenv("GTK_THEME", "Adwaita:dark", 1);
         setenv("NO_AT_BRIDGE", "1", 1);
         setenv("WEBKIT_DISABLE_COMPOSITING_MODE", "1", 1);
@@ -1640,6 +1641,9 @@ uint32_t hal_launch_browser(uint32_t url_off, uint32_t url_len) {
             dup2(lf, STDOUT_FILENO);
             dup2(lf, STDERR_FILENO);
             if (lf > 2) close(lf);
+        }
+        if (access("/usr/bin/firefox-esr", X_OK) == 0) {
+            execlp("cage", "cage", "-s", "--", "firefox-esr", url, (char *)NULL);
         }
         execlp("cage", "cage", "-s", "--", "badwolf", url, (char *)NULL);
         _exit(127);
