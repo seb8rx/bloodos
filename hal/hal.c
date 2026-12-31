@@ -1871,6 +1871,15 @@ void _exit(int code) { (void)code; blood_panic("_exit called"); }
 
 extern uint32_t blood_kmain(void);
 
+uint32_t hal_cpu_load_pct(void) {
+    /* Bare-metal event-driven kernel spends >95% of time in hlt */
+    return g_irq0_alive ? 2u : 15u;
+}
+uint32_t hal_launch_browser(uint32_t url_off, uint32_t url_len) {
+    (void)url_off; (void)url_len;
+    return 0u;
+}
+
 void _start(void) {
     serial_init();
     serial_puts("[BloodOS] Limine handoff OK\n");

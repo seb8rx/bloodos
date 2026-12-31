@@ -638,7 +638,7 @@ static void poll_evdev(void) {
         while (read(g_ev_fds[i], &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
             if (ev.type == EV_KEY) {
                 if (ev.code == BTN_TOUCH) {
-                    if (ev.value == 0) { g_ev_abs_valid_x[i] = false; g_ev_abs_valid_y[i] = false; }
+                    if (ev.value == 0) { g_ev_abs_valid_x[i] = false; g_ev_abs_valid_y[i] = false; g_ev_rem_x = 0; g_ev_rem_y = 0; }
                     continue;
                 }
                 if (ev.code == BTN_LEFT) {
@@ -711,40 +711,47 @@ static void poll_evdev(void) {
                 }
             } else if (ev.type == EV_ABS && g_ev_is_abs[i]) {
                 if (ev.code == ABS_X && g_ev_abs_maxx[i] > g_ev_abs_minx[i]) {
-                    int nx = (int)((int64_t)(ev.value - g_ev_abs_minx[i]) * (int64_t)g_fb_w / (int64_t)(g_ev_abs_maxx[i] - g_ev_abs_minx[i]));
+                    int span = g_ev_abs_maxx[i] - g_ev_abs_minx[i];
                     if (g_ev_abs_valid_x[i]) {
-                        int raw_dx = nx - g_ev_abs_x[i];
-                        if (raw_dx > -120 && raw_dx < 120) {
-                            int acc = g_ev_rem_x + raw_dx;
-                            int dx = acc / 2;
-                            g_ev_rem_x = acc - dx * 2;
-                            if (dx != 0) {
-                                g_mouse_x += dx;
-                                if (g_mouse_x < 0) g_mouse_x = 0;
-                                if (g_mouse_x >= (int32_t)g_fb_w) g_mouse_x = (int32_t)g_fb_w - 1;
-                                g_mouse_moved = true;
+                        int raw_dx = ev.value - g_ev_abs_x[i];
+                        if (raw_dx > -(span / 4) && raw_dx < (span / 4)) {
+                            /* Filter ±2-unit Synaptics capacitive jitter while keeping sub-pixel precision */
+                            if (raw_dx > 2 || raw_dx < -2) {
+                                int64_t denom = (int64_t)span * 2;
+                                int64_t acc = (int64_t)g_ev_rem_x + (int64_t)raw_dx * (int64_t)g_fb_w;
+                                int dx = (int)(acc / denom);
+                                g_ev_rem_x = (int)(acc - (int64_t)dx * denom);
+                                if (dx != 0) {
+                                    g_mouse_x += dx;
+                                    if (g_mouse_x < 0) g_mouse_x = 0;
+                                    if (g_mouse_x >= (int32_t)g_fb_w) g_mouse_x = (int32_t)g_fb_w - 1;
+                                    g_mouse_moved = true;
+                                }
                             }
                         }
                     }
-                    g_ev_abs_x[i] = nx;
+                    g_ev_abs_x[i] = ev.value;
                     g_ev_abs_valid_x[i] = true;
                 } else if (ev.code == ABS_Y && g_ev_abs_maxy[i] > g_ev_abs_miny[i]) {
-                    int ny = (int)((int64_t)(ev.value - g_ev_abs_miny[i]) * (int64_t)g_fb_h / (int64_t)(g_ev_abs_maxy[i] - g_ev_abs_miny[i]));
+                    int span = g_ev_abs_maxy[i] - g_ev_abs_miny[i];
                     if (g_ev_abs_valid_y[i]) {
-                        int raw_dy = ny - g_ev_abs_y[i];
-                        if (raw_dy > -120 && raw_dy < 120) {
-                            int acc = g_ev_rem_y + raw_dy;
-                            int dy = acc / 2;
-                            g_ev_rem_y = acc - dy * 2;
-                            if (dy != 0) {
-                                g_mouse_y += dy;
-                                if (g_mouse_y < 0) g_mouse_y = 0;
-                                if (g_mouse_y >= (int32_t)g_fb_h) g_mouse_y = (int32_t)g_fb_h - 1;
-                                g_mouse_moved = true;
+                        int raw_dy = ev.value - g_ev_abs_y[i];
+                        if (raw_dy > -(span / 4) && raw_dy < (span / 4)) {
+                            if (raw_dy > 2 || raw_dy < -2) {
+                                int64_t denom = (int64_t)span * 2;
+                                int64_t acc = (int64_t)g_ev_rem_y + (int64_t)raw_dy * (int64_t)g_fb_h;
+                                int dy = (int)(acc / denom);
+                                g_ev_rem_y = (int)(acc - (int64_t)dy * denom);
+                                if (dy != 0) {
+                                    g_mouse_y += dy;
+                                    if (g_mouse_y < 0) g_mouse_y = 0;
+                                    if (g_mouse_y >= (int32_t)g_fb_h) g_mouse_y = (int32_t)g_fb_h - 1;
+                                    g_mouse_moved = true;
+                                }
                             }
                         }
                     }
-                    g_ev_abs_y[i] = ny;
+                    g_ev_abs_y[i] = ev.value;
                     g_ev_abs_valid_y[i] = true;
                 }
             }
@@ -759,7 +766,16 @@ uint32_t hal_poll_key(void) {
     g_kbd_tail = (g_kbd_tail + 1u) & (KBD_RING_SIZE - 1u);
     return k;
 }
-void hal_cpu_idle(void) { usleep(8000); }
+void hal_cpu_idle(void) {
+    if (g_ev_cnt <= 0) { usleep(8000); return; }
+    struct pollfd pfds[MAX_EV_FDS];
+    for (int i = 0; i < g_ev_cnt; i++) {
+        pfds[i].fd = g_ev_fds[i];
+        pfds[i].events = POLLIN;
+        pfds[i].revents = 0;
+    }
+    (void)poll(pfds, (nfds_t)g_ev_cnt, 16);
+}
 uint32_t hal_mouse_x(void) { return (uint32_t)g_mouse_x; }
 uint32_t hal_mouse_y(void) { return (uint32_t)g_mouse_y; }
 uint32_t hal_click_x(void) { return (uint32_t)g_click_x; }
@@ -1530,6 +1546,130 @@ uint32_t hal_wifi_scan(void) {
 
     wifi_sort_aps();
     return g_wifi_ap_count;
+}
+
+/* ---- Real CPU Load (/proc/stat delta) ---- */
+static uint64_t g_cpu_prev_busy = 0;
+static uint64_t g_cpu_prev_total = 0;
+static uint32_t g_cpu_last_pct = 1;
+
+uint32_t hal_cpu_load_pct(void) {
+    FILE *f = fopen("/proc/stat", "r");
+    if (!f) return g_cpu_last_pct;
+    unsigned long long u = 0, n = 0, s = 0, id = 0, io = 0, irq = 0, sirq = 0, st = 0;
+    int got = fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu %llu",
+                     &u, &n, &s, &id, &io, &irq, &sirq, &st);
+    fclose(f);
+    if (got < 4) return g_cpu_last_pct;
+    uint64_t busy = (uint64_t)(u + n + s + irq + sirq + st);
+    uint64_t total = busy + (uint64_t)(id + io);
+    if (g_cpu_prev_total > 0 && total > g_cpu_prev_total) {
+        uint64_t dt = total - g_cpu_prev_total;
+        uint64_t db = (busy >= g_cpu_prev_busy) ? (busy - g_cpu_prev_busy) : 0;
+        if (db > dt) db = dt;
+        uint32_t pct = (uint32_t)((db * 100ULL) / dt);
+        if (pct > 100u) pct = 100u;
+        g_cpu_last_pct = pct;
+    }
+    g_cpu_prev_busy = busy;
+    g_cpu_prev_total = total;
+    return g_cpu_last_pct;
+}
+
+/* ---- Full-Web Browser Handoff (Cage Wayland + BadWolf WebKitGTK) ---- */
+uint32_t hal_launch_browser(uint32_t url_off, uint32_t url_len) {
+    char url[256];
+    bool valid_url = false;
+    if (url_off <= sizeof(g_scratch_mem) && url_len <= sizeof(g_scratch_mem) - url_off &&
+        url_len >= 8u && url_len < sizeof(url) - 1u) {
+        valid_url = true;
+        for (uint32_t i = 0; i < url_len; i++) {
+            uint8_t c = g_scratch_mem[url_off + i];
+            if (c < 33u || c > 126u || c == '\'' || c == '"' || c == ';' || c == '|' || c == '$' || c == '`') {
+                valid_url = false;
+                break;
+            }
+            url[i] = (char)c;
+        }
+        if (valid_url) {
+            url[url_len] = '\0';
+            if (strncasecmp(url, "http://", 7) != 0 && strncasecmp(url, "https://", 8) != 0) {
+                valid_url = false;
+            }
+        }
+    }
+    if (!valid_url) {
+        strcpy(url, "https://duckduckgo.com");
+    }
+
+    /* Release evdev & VT graphics mode cleanly (clear tty first so no console text flashes) */
+    for (int i = 0; i < g_ev_cnt; i++) (void)ioctl(g_ev_fds[i], EVIOCGRAB, 0);
+    if (g_tty_fd >= 0) {
+        const char *cls = "\033[2J\033[H\033[?25l";
+        (void)write(g_tty_fd, cls, 13);
+        (void)ioctl(g_tty_fd, KDSETMODE, KD_TEXT);
+    }
+
+    (void)mkdir("/tmp/bloodos-run", 0700);
+    (void)chmod("/tmp/bloodos-run", 0700);
+    pid_t pid = fork();
+    if (pid < 0) {
+        if (g_tty_fd >= 0) (void)ioctl(g_tty_fd, KDSETMODE, KD_GRAPHICS);
+        for (int i = 0; i < g_ev_cnt; i++) (void)ioctl(g_ev_fds[i], EVIOCGRAB, 1);
+        hal_present();
+        return 0u;
+    }
+    if (pid == 0) {
+        signal(SIGINT, SIG_DFL);
+        signal(SIGQUIT, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGPIPE, SIG_DFL);
+        setenv("XDG_RUNTIME_DIR", "/tmp/bloodos-run", 1);
+        setenv("XDG_VTNR", "1", 0);
+        setenv("SEATD_SOCK", "/run/seatd.sock", 0);
+        setenv("WLR_RENDERER", "pixman", 1);
+        setenv("GDK_BACKEND", "wayland", 1);
+        setenv("GTK_THEME", "Adwaita:dark", 1);
+        setenv("NO_AT_BRIDGE", "1", 1);
+        setenv("WEBKIT_DISABLE_COMPOSITING_MODE", "1", 1);
+        setenv("XKB_DEFAULT_LAYOUT", (g_keymap != 0) ? "de" : "us", 1);
+        int dn = open("/dev/null", O_RDONLY);
+        if (dn >= 0) { dup2(dn, STDIN_FILENO); if (dn > 2) close(dn); }
+        int lf = open("/tmp/bloodos-cage.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (lf >= 0) {
+            dup2(lf, STDOUT_FILENO);
+            dup2(lf, STDERR_FILENO);
+            if (lf > 2) close(lf);
+        }
+        execlp("cage", "cage", "-s", "--", "badwolf", url, (char *)NULL);
+        _exit(127);
+    }
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+
+    /* Reclaim VT graphics mode + evdev grabs and flush stale input events */
+    if (g_tty_fd >= 0) {
+        const char *hide_cur = "\033[?25l";
+        (void)write(g_tty_fd, hide_cur, 6);
+        (void)ioctl(g_tty_fd, KDSETMODE, KD_GRAPHICS);
+    }
+    struct input_event ev;
+    for (int i = 0; i < g_ev_cnt; i++) {
+        (void)ioctl(g_ev_fds[i], EVIOCGRAB, 1);
+        while (read(g_ev_fds[i], &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {}
+        g_ev_abs_valid_x[i] = false;
+        g_ev_abs_valid_y[i] = false;
+    }
+    g_shift = false; g_ctrl = false; g_altgr = false;
+    g_kbd_head = 0; g_kbd_tail = 0;
+    g_mouse_buttons = 0; g_ev_rem_x = 0; g_ev_rem_y = 0;
+    g_mouse_clicked = false; g_mouse_rclicked = false; g_mouse_moved = false;
+    g_cur_drawn_x = -1; g_cur_drawn_y = -1;
+    g_hw_backlight = linux_set_hw_backlight(g_brightness);
+    hal_present();
+
+    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 1u : 0u;
 }
 
 uint32_t hal_wifi_ssid_count(void) { return g_wifi_ap_count; }

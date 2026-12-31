@@ -92,6 +92,8 @@ pub extern service Hal {
     fn net_mac_byte(idx: u32) -> u32 = "hal_net_mac_byte"
     fn net_dhcp() -> u32 = "hal_net_dhcp"
     fn net_http_get(url_off: u32, url_len: u32, dst_off: u32, dst_cap: u32) -> u32 = "hal_net_http_get"
+    fn cpu_load_pct() -> u32 = "hal_cpu_load_pct"
+    fn launch_browser(url_off: u32, url_len: u32) -> u32 = "hal_launch_browser"
     fn rdtsc() -> u64 = "hal_rdtsc"
     fn cpu_pause() -> () = "hal_cpu_pause"
     fn cpu_idle() -> () = "hal_cpu_idle"
@@ -4149,7 +4151,7 @@ pub fn blood_kmain() -> u32 {
 
         for ti_u64 in 0..32 {
             let ti: u32 = ti_u64.to_u32()
-            Hal.mem_write(TELEM_BASE + ti, 45 + ((ti * 17) & 127))
+            Hal.mem_write(TELEM_BASE + ti, 3)
         }
 
         let first_f: u32 = fs_first_used()
@@ -4965,6 +4967,20 @@ pub fn blood_kmain() -> u32 {
                             term_prompt(mut t, p0, th)
                             redraw_all(mut app, mut os, mut t, calc, w, h)
                             need_prompt = false
+                        } else if cmd_eq(sp, "web") {
+                            let ok_b: u32 = if arg_len > 0 {
+                                Hal.launch_browser(CMD_BUF + arg_start, arg_len)
+                            } else {
+                                Hal.launch_browser(WEB_URL_BUF, os.web_url_len)
+                            }
+                            if ok_b == 0 {
+                                term_println(mut t, p0, "Full Web browser requires Wi-Fi Edition (BadWolf + Cage).", th.warn_col, th)
+                            } else {
+                                term_println(mut t, p0, "Returned from Full Web browser.", th.ok_col, th)
+                                term_prompt(mut t, p0, th)
+                                redraw_all(mut app, mut os, mut t, calc, w, h)
+                                need_prompt = false
+                            }
                         } else if cmd_eq(sp, "net") {
                             if Hal.net_present() == 0 {
                                 term_println(mut t, p0, "Ethernet: No AR8152 NIC detected.", th.warn_col, th)
@@ -5511,7 +5527,9 @@ pub fn blood_kmain() -> u32 {
                 os.uptime_sec = (os.uptime_sec + 1) & 0xFFFFFF
                 if os.sw_running != 0 { os.sw_secs = (os.sw_secs + 1) % 6000 }
 
-                let sample: u32 = (40 + (((Hal.rdtsc() >> 4) ^ (os.uptime_sec.to_u64() * 29)) & 191).to_u32()) & 255
+                let cpu_raw: u32 = Hal.cpu_load_pct()
+                let cpu_cl: u32 = if cpu_raw > 100 { 100 } else { cpu_raw }
+                let sample: u32 = (cpu_cl * 255) / 100
                 Hal.mem_write(TELEM_BASE + os.telem_head, sample)
                 os.telem_head = (os.telem_head + 1) & 31
 

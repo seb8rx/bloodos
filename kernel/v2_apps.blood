@@ -1358,6 +1358,11 @@ fn web_tb_at(p: Pane, mx: u32, my: u32) -> u32 {
     99
 }
 
+fn web_full_btn_rect(p: Pane) -> Rect needs { Hal } {
+    if Hal.net_is_wifi() == 0 || p.cw < 640 { return rect_new(0, 0, 0, 0) }
+    rect_new(p.cx + p.cw - 88, p.cy, 88, 24)
+}
+
 fn web_bm_rect(p: Pane, bi: u32) -> Rect {
     let bx: u32 = p.cx + bi * 92
     if bi >= 9 || bx + 86 > p.cx + p.cw { return rect_new(0, 0, 0, 0) }
@@ -1519,6 +1524,12 @@ fn draw_web_v5_body(p: Pane, mut app: AppV2State, mut os: OsState, th: Theme) ne
         Hal.fill_rounded_rect(tab_x, tab_y, 28, 24, 8, th.card_bg)
         Hal.draw_rounded_border(tab_x, tab_y, 28, 24, 8, th.border_dim)
         draw_text_trans(tab_x + 10, tab_y + 4, "+", th.accent_hi, 1)
+    }
+    let fbr: Rect = web_full_btn_rect(p)
+    if fbr.w > 0 {
+        Hal.fill_rounded_rect(fbr.x, fbr.y, fbr.w, fbr.h, 8, th.card_bg)
+        Hal.draw_rounded_border(fbr.x, fbr.y, fbr.w, fbr.h, 8, th.ok_col)
+        draw_text_center(fbr.x, fbr.w, fbr.y + 4, "Full Web", th.ok_col, 1)
     }
 
     // Row 1: Browser Toolbar: [<] [>] [reload] [home] [URL] [Go] [reader] [save] [bookmark] [find] [^] [v]
@@ -1886,6 +1897,10 @@ fn web_v5_handle_click(mx: u32, my: u32, p0: Pane, mut app: AppV2State, mut os: 
         }
         if app.web_tab_count < WEB_TABS_MAX && tab_x + 28 <= p0.cx + p0.cw && mx >= tab_x && mx < tab_x + 28 {
             if web_v5_tab_new(mut app, mut os) { return V2_ACT_REDRAW_PANE }
+        }
+        if rect_hit(web_full_btn_rect(p0), mx, my) {
+            let _ = Hal.launch_browser(WEB_URL_BUF, os.web_url_len)
+            return V2_ACT_REDRAW_ALL
         }
         return V2_ACT_NONE
     }
