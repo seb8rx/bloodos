@@ -98,6 +98,7 @@ static int  g_ev_fds[MAX_EV_FDS];
 static int  g_ev_abs_x[MAX_EV_FDS], g_ev_abs_y[MAX_EV_FDS];
 static int  g_ev_abs_minx[MAX_EV_FDS], g_ev_abs_miny[MAX_EV_FDS];
 static int  g_ev_abs_maxx[MAX_EV_FDS], g_ev_abs_maxy[MAX_EV_FDS];
+static int  g_ev_rem_x = 0, g_ev_rem_y = 0;
 static bool g_ev_is_abs[MAX_EV_FDS];
 static bool g_ev_abs_valid_x[MAX_EV_FDS], g_ev_abs_valid_y[MAX_EV_FDS];
 static int  g_ev_cnt = 0;
@@ -556,26 +557,41 @@ static void poll_evdev(void) {
                 }
             } else if (ev.type == EV_REL) {
                 if (ev.code == REL_X) {
-                    g_mouse_x += ev.value;
-                    if (g_mouse_x < 0) g_mouse_x = 0;
-                    if (g_mouse_x >= (int32_t)g_fb_w) g_mouse_x = (int32_t)g_fb_w - 1;
-                    g_mouse_moved = true;
+                    int acc = g_ev_rem_x + ev.value * 3;
+                    int dx = acc / 5;
+                    g_ev_rem_x = acc - dx * 5;
+                    if (dx != 0) {
+                        g_mouse_x += dx;
+                        if (g_mouse_x < 0) g_mouse_x = 0;
+                        if (g_mouse_x >= (int32_t)g_fb_w) g_mouse_x = (int32_t)g_fb_w - 1;
+                        g_mouse_moved = true;
+                    }
                 } else if (ev.code == REL_Y) {
-                    g_mouse_y += ev.value;
-                    if (g_mouse_y < 0) g_mouse_y = 0;
-                    if (g_mouse_y >= (int32_t)g_fb_h) g_mouse_y = (int32_t)g_fb_h - 1;
-                    g_mouse_moved = true;
+                    int acc = g_ev_rem_y + ev.value * 3;
+                    int dy = acc / 5;
+                    g_ev_rem_y = acc - dy * 5;
+                    if (dy != 0) {
+                        g_mouse_y += dy;
+                        if (g_mouse_y < 0) g_mouse_y = 0;
+                        if (g_mouse_y >= (int32_t)g_fb_h) g_mouse_y = (int32_t)g_fb_h - 1;
+                        g_mouse_moved = true;
+                    }
                 }
             } else if (ev.type == EV_ABS && g_ev_is_abs[i]) {
                 if (ev.code == ABS_X && g_ev_abs_maxx[i] > g_ev_abs_minx[i]) {
                     int nx = (int)((int64_t)(ev.value - g_ev_abs_minx[i]) * (int64_t)g_fb_w / (int64_t)(g_ev_abs_maxx[i] - g_ev_abs_minx[i]));
                     if (g_ev_abs_valid_x[i]) {
-                        int dx = nx - g_ev_abs_x[i];
-                        if (dx > -120 && dx < 120) {
-                            g_mouse_x += dx;
-                            if (g_mouse_x < 0) g_mouse_x = 0;
-                            if (g_mouse_x >= (int32_t)g_fb_w) g_mouse_x = (int32_t)g_fb_w - 1;
-                            g_mouse_moved = true;
+                        int raw_dx = nx - g_ev_abs_x[i];
+                        if (raw_dx > -120 && raw_dx < 120) {
+                            int acc = g_ev_rem_x + raw_dx;
+                            int dx = acc / 2;
+                            g_ev_rem_x = acc - dx * 2;
+                            if (dx != 0) {
+                                g_mouse_x += dx;
+                                if (g_mouse_x < 0) g_mouse_x = 0;
+                                if (g_mouse_x >= (int32_t)g_fb_w) g_mouse_x = (int32_t)g_fb_w - 1;
+                                g_mouse_moved = true;
+                            }
                         }
                     }
                     g_ev_abs_x[i] = nx;
@@ -583,12 +599,17 @@ static void poll_evdev(void) {
                 } else if (ev.code == ABS_Y && g_ev_abs_maxy[i] > g_ev_abs_miny[i]) {
                     int ny = (int)((int64_t)(ev.value - g_ev_abs_miny[i]) * (int64_t)g_fb_h / (int64_t)(g_ev_abs_maxy[i] - g_ev_abs_miny[i]));
                     if (g_ev_abs_valid_y[i]) {
-                        int dy = ny - g_ev_abs_y[i];
-                        if (dy > -120 && dy < 120) {
-                            g_mouse_y += dy;
-                            if (g_mouse_y < 0) g_mouse_y = 0;
-                            if (g_mouse_y >= (int32_t)g_fb_h) g_mouse_y = (int32_t)g_fb_h - 1;
-                            g_mouse_moved = true;
+                        int raw_dy = ny - g_ev_abs_y[i];
+                        if (raw_dy > -120 && raw_dy < 120) {
+                            int acc = g_ev_rem_y + raw_dy;
+                            int dy = acc / 2;
+                            g_ev_rem_y = acc - dy * 2;
+                            if (dy != 0) {
+                                g_mouse_y += dy;
+                                if (g_mouse_y < 0) g_mouse_y = 0;
+                                if (g_mouse_y >= (int32_t)g_fb_h) g_mouse_y = (int32_t)g_fb_h - 1;
+                                g_mouse_moved = true;
+                            }
                         }
                     }
                     g_ev_abs_y[i] = ny;
@@ -780,7 +801,14 @@ uint32_t hal_net_mac_byte(uint32_t idx) {
     return b;
 }
 
-static uint8_t g_http_raw[65536];
+static uint8_t g_http_raw[262144];
+
+static int hex_val(uint8_t c) {
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+    return -1;
+}
 
 static bool ci_prefix(const uint8_t *s, uint32_t rem, const char *lit) {
     uint32_t l = (uint32_t)strlen(lit);
@@ -829,11 +857,17 @@ static uint32_t html_clean_for_bloodweb(const uint8_t *src, uint32_t slen, uint8
 
             if (ci_tag(t, tlen, "head") || ci_tag(t, tlen, "script") ||
                 ci_tag(t, tlen, "style") || ci_tag(t, tlen, "svg") ||
-                ci_tag(t, tlen, "noscript")) {
+                ci_tag(t, tlen, "noscript") || ci_tag(t, tlen, "nav") ||
+                ci_tag(t, tlen, "footer") || ci_tag(t, tlen, "aside") ||
+                ci_tag(t, tlen, "form") || ci_tag(t, tlen, "select") ||
+                ci_tag(t, tlen, "button")) {
                 if (!self_close) skip_depth++;
             } else if (ci_tag(t, tlen, "/head") || ci_tag(t, tlen, "/script") ||
                        ci_tag(t, tlen, "/style") || ci_tag(t, tlen, "/svg") ||
-                       ci_tag(t, tlen, "/noscript")) {
+                       ci_tag(t, tlen, "/noscript") || ci_tag(t, tlen, "/nav") ||
+                       ci_tag(t, tlen, "/footer") || ci_tag(t, tlen, "/aside") ||
+                       ci_tag(t, tlen, "/form") || ci_tag(t, tlen, "/select") ||
+                       ci_tag(t, tlen, "/button")) {
                 if (skip_depth > 0) skip_depth--;
             } else if (skip_depth == 0) {
                 if (ci_tag(t, tlen, "a")) {
@@ -848,11 +882,40 @@ static uint32_t html_clean_for_bloodweb(const uint8_t *src, uint32_t slen, uint8
                                 uint32_t ve = v;
                                 while (ve < tlen && t[ve] != q) ve++;
                                 uint32_t hlen = ve - v;
-                                if (hlen > 0 && hlen <= 200 && out + 11 + hlen < dcap) {
-                                    memcpy(dst + out, "<a href=\"", 9); out += 9;
-                                    memcpy(dst + out, t + v, hlen); out += hlen;
-                                    dst[out++] = '"'; dst[out++] = '>';
-                                    last_sp = false;
+                                /* Skip #anchors and javascript: links */
+                                if (hlen > 0 && t[v] != '#' && !ci_prefix(t + v, hlen, "javascript:")) {
+                                    /* Unwrap DuckDuckGo Lite redirect ?uddg=<encoded_url> */
+                                    uint8_t decoded[220];
+                                    uint32_t dlen = 0;
+                                    const uint8_t *hs = t + v;
+                                    uint32_t uddg_pos = hlen;
+                                    for (uint32_t u = 0; u + 5 < hlen; u++) {
+                                        if (ci_prefix(hs + u, hlen - u, "uddg=")) { uddg_pos = u + 5; break; }
+                                    }
+                                    if (uddg_pos < hlen) {
+                                        for (uint32_t u = uddg_pos; u < hlen && hs[u] != '&' && dlen < 200; u++) {
+                                            if (hs[u] == '%' && u + 2 < hlen) {
+                                                int hi = hex_val(hs[u + 1]), lo = hex_val(hs[u + 2]);
+                                                if (hi >= 0 && lo >= 0) {
+                                                    uint8_t ch = (uint8_t)((hi << 4) | lo);
+                                                    if (ch >= 33 && ch <= 126 && ch != '"') decoded[dlen++] = ch;
+                                                    u += 2;
+                                                    continue;
+                                                }
+                                            }
+                                            if (hs[u] >= 33 && hs[u] <= 126 && hs[u] != '"') decoded[dlen++] = hs[u];
+                                        }
+                                    } else {
+                                        for (uint32_t u = 0; u < hlen && dlen < 200; u++) {
+                                            if (hs[u] >= 33 && hs[u] <= 126 && hs[u] != '"') decoded[dlen++] = hs[u];
+                                        }
+                                    }
+                                    if (dlen > 0 && out + 11 + dlen < dcap) {
+                                        memcpy(dst + out, "<a href=\"", 9); out += 9;
+                                        memcpy(dst + out, decoded, dlen); out += dlen;
+                                        dst[out++] = '"'; dst[out++] = '>';
+                                        last_sp = false;
+                                    }
                                 }
                             }
                             break;

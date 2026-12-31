@@ -125,18 +125,10 @@ const HIST_BASE: u32      = 64
 const HIST_SLOTS: u32     = 8
 const CMD_MAX: u32        = 48
 const TELEM_BASE: u32     = 640
-const WEB_URL_BUF: u32    = 704
-const WEB_URL_MAX: u32    = 62
-const WEB_HIST_BASE: u32  = 768
-const WEB_HIST_MAX: u32   = 4
 const FS_META_BASE: u32   = 1024
-const WEB_LINKS_BASE: u32 = 3072
-const WEB_LINKS_MAX: u32  = 16
 const FS_DATA_BASE: u32   = 4096
 const FS_MAX_FILES: u32   = 32
 const FS_FILE_CAP: u32    = 4096
-const WEB_PAGE_BUF: u32   = 135168
-const WEB_PAGE_CAP: u32   = 8192
 const TERM_CHAR_BASE: u32 = 143360
 const TERM_COL_BASE: u32  = 149504
 const TERM_RING_ROWS: u32 = 64
@@ -144,7 +136,15 @@ const TERM_LINE_CAP: u32  = 96
 const CLIP_BUF: u32       = 155648
 const CLIP_CAP: u32       = 256
 const SECTOR_BUF: u32     = 156160
-const WEB_TMP_URL: u32    = 156672
+const WEB_URL_BUF: u32    = 160000
+const WEB_URL_MAX: u32    = 118
+const WEB_TMP_URL: u32    = 160128
+const WEB_HIST_BASE: u32  = 160384
+const WEB_HIST_MAX: u32   = 4
+const WEB_LINKS_BASE: u32 = 160896
+const WEB_LINKS_MAX: u32  = 32
+const WEB_PAGE_BUF: u32   = 165000
+const WEB_PAGE_CAP: u32   = 32768
 
 const CALC_LIMIT: i64   = 999999999999
 
@@ -1862,16 +1862,16 @@ fn web_hist_push(mut os: OsState) needs { Hal } {
         s
     } else {
         for k in 0..(WEB_HIST_MAX - 1) {
-            let src_b: u32 = WEB_HIST_BASE + (k + 1) * 64
-            let dst_b: u32 = WEB_HIST_BASE + k * 64
-            for j_u64 in 0..64 {
+            let src_b: u32 = WEB_HIST_BASE + (k + 1) * 128
+            let dst_b: u32 = WEB_HIST_BASE + k * 128
+            for j_u64 in 0..128 {
                 let j: u32 = j_u64.to_u32()
                 Hal.mem_write(dst_b + j, Hal.mem_read(src_b + j))
             }
         }
         WEB_HIST_MAX - 1
     }
-    let base: u32 = WEB_HIST_BASE + slot * 64
+    let base: u32 = WEB_HIST_BASE + slot * 128
     Hal.mem_write(base, os.web_url_len)
     for i in 0..os.web_url_len { Hal.mem_write(base + 1 + i, Hal.mem_read(WEB_URL_BUF + i)) }
     os.web_hist_idx = slot
@@ -1879,7 +1879,7 @@ fn web_hist_push(mut os: OsState) needs { Hal } {
 
 fn web_hist_restore(mut os: OsState, idx: u32) needs { Hal } {
     if idx >= os.web_hist_len { return }
-    let base: u32 = WEB_HIST_BASE + idx * 64
+    let base: u32 = WEB_HIST_BASE + idx * 128
     let n: u32 = Hal.mem_read(base)
     let clen: u32 = if n > WEB_URL_MAX { WEB_URL_MAX } else { n }
     for i in 0..clen { Hal.mem_write(WEB_URL_BUF + i, Hal.mem_read(base + 1 + i)) }
@@ -1967,27 +1967,52 @@ fn web_load_current(mut os: OsState) needs { Hal } {
     } else if web_url_starts(os, "https://") {
         web_page_puts(mut plen, "<h1>HTTPS Requires Wi-Fi Edition</h1><p>Boot <b>BloodOS v1.2.0 (Wi-Fi Edition)</b> from Limine to browse live <code>https://</code> sites over Wi-Fi, or try <code>http://info.cern.ch</code> on wired Ethernet.</p><p><a href=\"blood://home\">Back to Home</a></p>")
     } else if Hal.net_is_wifi() != 0 && os.web_url_len > 0 {
-        // Treat plain text in URL bar as a live DuckDuckGo Lite search query!
-        let pfx: str = "https://lite.duckduckgo.com/lite/?q="
-        let pl: u32 = pfx.len().to_u32()
-        let out_l: u32 = 0
-        for pi in 0..pl { Hal.mem_write(WEB_TMP_URL + out_l, pfx.byte(pi.to_u64()).to_u32()); out_l += 1 }
+        // Smart URL bar: domain with '.' and no spaces -> https://<domain>, else DuckDuckGo Lite search!
+        let has_dot: bool = false
+        let has_sp: bool = false
         for qi in 0..os.web_url_len {
-            if out_l < 120 {
-                let c: u32 = Hal.mem_read(WEB_URL_BUF + qi)
-                if c == 32 { Hal.mem_write(WEB_TMP_URL + out_l, 43); out_l += 1 }
-                else if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95 {
-                    Hal.mem_write(WEB_TMP_URL + out_l, c); out_l += 1
+            let c: u32 = Hal.mem_read(WEB_URL_BUF + qi)
+            if c == 46 { has_dot = true }
+            if c == 32 { has_sp = true }
+        }
+        if has_dot && !has_sp {
+            let pfx: str = "https://"
+            let out_l: u32 = 0
+            for pi in 0..8 { Hal.mem_write(WEB_TMP_URL + out_l, pfx.byte(pi).to_u32()); out_l += 1 }
+            for qi in 0..os.web_url_len {
+                if out_l < WEB_URL_MAX { Hal.mem_write(WEB_TMP_URL + out_l, Hal.mem_read(WEB_URL_BUF + qi)); out_l += 1 }
+            }
+            for ui in 0..out_l { Hal.mem_write(WEB_URL_BUF + ui, Hal.mem_read(WEB_TMP_URL + ui)) }
+            os.web_url_len = out_l
+            let got: u32 = Hal.net_http_get(WEB_URL_BUF, os.web_url_len, WEB_PAGE_BUF, WEB_PAGE_CAP)
+            if got != 0xFFFFFFFF {
+                os.web_page_len = got
+                os.web_scroll = 0
+                return
+            }
+            web_page_puts(mut plen, "<h1>Page Load Failed</h1><p>Could not fetch that domain over Wi-Fi.</p><p><a href=\"blood://home\">Back to Home</a></p>")
+        } else {
+            let pfx: str = "https://lite.duckduckgo.com/lite/?q="
+            let pl: u32 = pfx.len().to_u32()
+            let out_l: u32 = 0
+            for pi in 0..pl { Hal.mem_write(WEB_TMP_URL + out_l, pfx.byte(pi.to_u64()).to_u32()); out_l += 1 }
+            for qi in 0..os.web_url_len {
+                if out_l < 180 {
+                    let c: u32 = Hal.mem_read(WEB_URL_BUF + qi)
+                    if c == 32 { Hal.mem_write(WEB_TMP_URL + out_l, 43); out_l += 1 }
+                    else if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95 {
+                        Hal.mem_write(WEB_TMP_URL + out_l, c); out_l += 1
+                    }
                 }
             }
+            let got: u32 = Hal.net_http_get(WEB_TMP_URL, out_l, WEB_PAGE_BUF, WEB_PAGE_CAP)
+            if got != 0xFFFFFFFF {
+                os.web_page_len = got
+                os.web_scroll = 0
+                return
+            }
+            web_page_puts(mut plen, "<h1>Search Failed</h1><p>Could not reach DuckDuckGo Lite. Check Wi-Fi with <code>net</code>.</p><p><a href=\"blood://home\">Back to Home</a></p>")
         }
-        let got: u32 = Hal.net_http_get(WEB_TMP_URL, out_l, WEB_PAGE_BUF, WEB_PAGE_CAP)
-        if got != 0xFFFFFFFF {
-            os.web_page_len = got
-            os.web_scroll = 0
-            return
-        }
-        web_page_puts(mut plen, "<h1>Search Failed</h1><p>Could not reach DuckDuckGo Lite. Check Wi-Fi with <code>net</code>.</p><p><a href=\"blood://home\">Back to Home</a></p>")
     } else {
         web_page_puts(mut plen, "<h1>Unknown URL Scheme</h1><p>Try <code>blood://home</code>, <code>blood://sys</code>, <code>blood://files</code>, <code>file://index.html</code>, or type a search query!</p><p><a href=\"blood://home\">Go Home</a></p>")
     }
@@ -2003,12 +2028,12 @@ fn web_navigate_str(mut os: OsState, s: str) needs { Hal } {
 
 fn web_record_link(mut os: OsState, x: u32, y: u32, w: u32, h: u32, href_start: u32, href_len: u32) needs { Hal } {
     if os.web_link_cnt >= WEB_LINKS_MAX || href_len == 0 { return }
-    let base: u32 = WEB_LINKS_BASE + os.web_link_cnt * 64
+    let base: u32 = WEB_LINKS_BASE + os.web_link_cnt * 128
     Hal.mem_write(base + 0, x & 255); Hal.mem_write(base + 1, (x >> 8) & 255)
     Hal.mem_write(base + 2, y & 255); Hal.mem_write(base + 3, (y >> 8) & 255)
     Hal.mem_write(base + 4, w & 255); Hal.mem_write(base + 5, (w >> 8) & 255)
     Hal.mem_write(base + 6, h & 255); Hal.mem_write(base + 7, (h >> 8) & 255)
-    let clen: u32 = if href_len > 54 { 54 } else { href_len }
+    let clen: u32 = if href_len > WEB_URL_MAX { WEB_URL_MAX } else { href_len }
     Hal.mem_write(base + 8, clen)
     for i in 0..clen {
         Hal.mem_write(base + 9 + i, Hal.mem_read(WEB_PAGE_BUF + href_start + i))
@@ -2912,7 +2937,7 @@ pub fn blood_kmain() -> u32 {
                             if os.web_url_focus != 0 { os.web_url_focus = 0; redrawn = true }
                             let hit: u32 = 99
                             for li in 0..os.web_link_cnt {
-                                let base: u32 = WEB_LINKS_BASE + li * 64
+                                let base: u32 = WEB_LINKS_BASE + li * 128
                                 let lx: u32 = Hal.mem_read(base + 0) | (Hal.mem_read(base + 1) << 8)
                                 let ly: u32 = Hal.mem_read(base + 2) | (Hal.mem_read(base + 3) << 8)
                                 let lw: u32 = Hal.mem_read(base + 4) | (Hal.mem_read(base + 5) << 8)
@@ -2922,9 +2947,9 @@ pub fn blood_kmain() -> u32 {
                                 }
                             }
                             if hit < os.web_link_cnt {
-                                let base: u32 = WEB_LINKS_BASE + hit * 64
+                                let base: u32 = WEB_LINKS_BASE + hit * 128
                                 let raw_ul: u32 = Hal.mem_read(base + 8)
-                                let ulen: u32 = if raw_ul > 54 { 54 } else { raw_ul }
+                                let ulen: u32 = if raw_ul > WEB_URL_MAX { WEB_URL_MAX } else { raw_ul }
                                 let has_scheme: bool = false
                                 let si: u32 = 0
                                 while (si + 2 < ulen) {
