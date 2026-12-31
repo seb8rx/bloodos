@@ -1879,6 +1879,18 @@ uint32_t hal_launch_browser(uint32_t url_off, uint32_t url_len) {
     (void)url_off; (void)url_len;
     return 0u;
 }
+uint32_t hal_web_embed_start(uint32_t w, uint32_t h, uint32_t url_off, uint32_t url_len) {
+    (void)w; (void)h; (void)url_off; (void)url_len;
+    return 0u;
+}
+uint32_t hal_web_embed_active(void) { return 0u; }
+void hal_web_embed_blit(uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh) {
+    (void)dx; (void)dy; (void)dw; (void)dh;
+}
+void hal_web_embed_mouse(uint32_t type, uint32_t x, uint32_t y, uint32_t btn) {
+    (void)type; (void)x; (void)y; (void)btn;
+}
+void hal_web_embed_key(uint32_t key) { (void)key; }
 
 void _start(void) {
     serial_init();

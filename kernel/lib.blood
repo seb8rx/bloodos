@@ -94,6 +94,11 @@ pub extern service Hal {
     fn net_http_get(url_off: u32, url_len: u32, dst_off: u32, dst_cap: u32) -> u32 = "hal_net_http_get"
     fn cpu_load_pct() -> u32 = "hal_cpu_load_pct"
     fn launch_browser(url_off: u32, url_len: u32) -> u32 = "hal_launch_browser"
+    fn web_embed_start(w: u32, h: u32, url_off: u32, url_len: u32) -> u32 = "hal_web_embed_start"
+    fn web_embed_active() -> u32 = "hal_web_embed_active"
+    fn web_embed_blit(dx: u32, dy: u32, dw: u32, dh: u32) -> () = "hal_web_embed_blit"
+    fn web_embed_mouse(typ: u32, x: u32, y: u32, btn: u32) -> () = "hal_web_embed_mouse"
+    fn web_embed_key(key: u32) -> () = "hal_web_embed_key"
     fn rdtsc() -> u64 = "hal_rdtsc"
     fn cpu_pause() -> () = "hal_cpu_pause"
     fn cpu_idle() -> () = "hal_cpu_idle"
@@ -281,6 +286,8 @@ struct OsState {
     win_open: u32      // 9-bit mask of open windows (bits 0..8, 0x1FF = all open)
     hover_dock: u32    // 0=none, 1..9 = hovered dock item
     hover_dash: u32    // 0=none, 1..4 = hovered empty-desktop tile
+    web_embed_on: u32  // 0=Blood HTML reader, 1=Embedded Live Firefox inside BloodWeb
+    last_embed_ms: u64 // 30 FPS blit timestamp
 }
 
 fn get_theme(id: u32) -> Theme {
@@ -4171,7 +4178,8 @@ pub fn blood_kmain() -> u32 {
             power_open: 0, power_sel: 0,
             wp_mode: 0, split_mode: 0,
             notif_head: 0, notif_count: 0, win_open: 0x1FF,
-            hover_dock: 0, hover_dash: 0
+            hover_dock: 0, hover_dash: 0,
+            web_embed_on: 0, last_embed_ms: 0
         }
         web_navigate_str(mut os, "blood://home")
         let app: AppV2State = app_v2_new()
@@ -4235,6 +4243,13 @@ pub fn blood_kmain() -> u32 {
                         draw_waybar(w, os, th)
                         Hal.present_rect(0, 0, w, 54)
                     } else {
+                        if os.ws == 4 && pane_is_visible(os, 0) && os.web_embed_on != 0 && Hal.web_embed_active() != 0 {
+                            let wp0: Pane = get_pane_win(w, h, os, 0)
+                            let vr: Rect = web_viewport_rect(wp0, os)
+                            if rect_hit(vr, hmx, hmy) {
+                                Hal.web_embed_mouse(1, hmx - vr.x, hmy - vr.y, 0)
+                            }
+                        }
                         Hal.present_cursor()
                     }
                 } else {
@@ -5565,6 +5580,20 @@ pub fn blood_kmain() -> u32 {
                     }
                 }
                 flush_v2_toast(mut app, mut os, w, h, th)
+            }
+
+            // 30 FPS live embedded browser refresh inside BloodWeb viewport (zero screen flash!)
+            if os.ws == 4 && pane_is_visible(os, 0) && os.web_embed_on != 0 && Hal.web_embed_active() != 0 && !any_modal_open(os) {
+                let now_ms: u64 = Hal.ticks_ms()
+                if now_ms >= os.last_embed_ms + 33 {
+                    os.last_embed_ms = now_ms
+                    let wp0: Pane = get_pane_win(w, h, os, 0)
+                    let vr: Rect = web_viewport_rect(wp0, os)
+                    if vr.w > 0 && vr.h > 0 {
+                        Hal.web_embed_blit(vr.x, vr.y, vr.w, vr.h)
+                        Hal.present_rect(vr.x, vr.y, vr.w, vr.h)
+                    }
+                }
             }
             Hal.cpu_idle()
         }

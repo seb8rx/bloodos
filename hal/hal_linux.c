@@ -232,7 +232,7 @@ void hal_set_volume(uint32_t pct) {
                 dup2(devnull, STDERR_FILENO);
                 if (devnull > STDERR_FILENO) close(devnull);
             }
-            execlp("amixer", "amixer", "sset", "Master", vol_arg, (char *)NULL);
+            execlp("amixer", "amixer", "-c", "1", "sset", "Master", vol_arg, (pct == 0u ? "mute" : "unmute"), (char *)NULL);
             _exit(127);
         }
         _exit(0);
@@ -243,19 +243,65 @@ void hal_set_volume(uint32_t pct) {
 }
 
 void hal_play_tone(uint32_t freq_hz, uint32_t ms) {
-    if (g_volume == 0u || freq_hz < 20u || freq_hz > 20000u || ms == 0u) return;
+    if (g_volume == 0u || freq_hz < 20u || freq_hz > 10000u || ms == 0u) return;
     if (ms > 1000u) ms = 1000u;
-    int fd = open("/dev/tty0", O_WRONLY | O_CLOEXEC);
-    if (fd < 0) fd = open("/dev/console", O_WRONLY | O_CLOEXEC);
-    if (fd >= 0) {
-        uint32_t div = 1193180u / freq_hz;
-        if (div < 1u) div = 1u;
-        if (div > 65535u) div = 65535u;
-        if (ioctl(fd, KIOCSOUND, (int)div) == 0) {
-            hal_delay_ms(ms);
-            (void)ioctl(fd, KIOCSOUND, 0);
+
+    /* Non-blocking double-fork PCM sine-approx chime via ALSA Card 1 speakers */
+    uint32_t vol = g_volume;
+    pid_t pid = fork();
+    if (pid == 0) {
+        pid_t gpid = fork();
+        if (gpid == 0) {
+            signal(SIGPIPE, SIG_DFL);
+            int pfd[2];
+            if (pipe(pfd) != 0) _exit(1);
+            pid_t ap = fork();
+            if (ap == 0) {
+                close(pfd[1]);
+                dup2(pfd[0], STDIN_FILENO);
+                if (pfd[0] > 2) close(pfd[0]);
+                int dn = open("/dev/null", O_WRONLY);
+                if (dn >= 0) { dup2(dn, STDOUT_FILENO); dup2(dn, STDERR_FILENO); if (dn > 2) close(dn); }
+                execlp("aplay", "aplay", "-q", "-D", "plughw:1,0", "-r", "22050", "-f", "S16_LE", "-c", "1", (char *)NULL);
+                _exit(127);
+            }
+            close(pfd[0]);
+            if (ap > 0) {
+                uint32_t sr = 22050u;
+                uint32_t total = (sr * ms) / 1000u;
+                if (total > 22050u) total = 22050u;
+                uint32_t amp = (vol * 140u); /* 0..14000 */
+                int16_t buf[512];
+                uint32_t phase = 0u;
+                uint32_t step = (uint32_t)(((uint64_t)freq_hz << 32) / sr);
+                uint32_t done = 0u;
+                while (done < total) {
+                    uint32_t chunk = total - done;
+                    if (chunk > 512u) chunk = 512u;
+                    for (uint32_t i = 0; i < chunk; i++) {
+                        uint32_t p = phase >> 16; /* 0..65535 */
+                        /* Smooth triangle wave with fade envelope */
+                        int32_t tri = (p < 32768u) ? ((int32_t)p - 16384) : (49152 - (int32_t)p);
+                        int32_t env = 256;
+                        uint32_t idx = done + i;
+                        if (idx < 128u) env = (int32_t)(idx * 2u);
+                        else if (total - idx < 256u) env = (int32_t)(total - idx);
+                        buf[i] = (int16_t)(((int64_t)tri * (int64_t)amp * (int64_t)env) >> 22);
+                        phase += step;
+                    }
+                    ssize_t wr = write(pfd[1], buf, chunk * sizeof(int16_t));
+                    if (wr <= 0) break;
+                    done += chunk;
+                }
+            }
+            close(pfd[1]);
+            if (ap > 0) { int st2 = 0; while (waitpid(ap, &st2, 0) < 0 && errno == EINTR) {} }
+            _exit(0);
         }
-        close(fd);
+        _exit(0);
+    } else if (pid > 0) {
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     }
 }
 
@@ -1674,6 +1720,209 @@ uint32_t hal_launch_browser(uint32_t url_off, uint32_t url_len) {
     hal_present();
 
     return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 1u : 0u;
+}
+
+/* ---- Embedded Live Browser inside BloodWeb (Xvfb -fbdir mmap + XTest input) ---- */
+static uint8_t  *g_xvfb_map = NULL;
+static uint32_t  g_xvfb_pix_off = 0;
+static uint32_t  g_xvfb_w = 0, g_xvfb_h = 0, g_xvfb_bpl = 0;
+static int       g_web_in_fd = -1;
+
+static uint32_t rd_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static void spawn_detached_x11_app(const char *const argv[]) {
+    pid_t p1 = fork();
+    if (p1 == 0) {
+        pid_t p2 = fork();
+        if (p2 == 0) {
+            signal(SIGINT, SIG_DFL); signal(SIGQUIT, SIG_DFL); signal(SIGTERM, SIG_DFL); signal(SIGPIPE, SIG_DFL);
+            setenv("DISPLAY", ":99", 1);
+            setenv("XDG_RUNTIME_DIR", "/tmp/bloodos-run", 1);
+            setenv("MOZ_ENABLE_WAYLAND", "0", 1);
+            setenv("GDK_BACKEND", "x11", 1);
+            setenv("GTK_THEME", "Adwaita:dark", 1);
+            setenv("NO_AT_BRIDGE", "1", 1);
+            int dn = open("/dev/null", O_RDWR);
+            if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
+            execvp(argv[0], (char *const *)argv);
+            _exit(127);
+        }
+        _exit(0);
+    } else if (p1 > 0) {
+        int st = 0;
+        while (waitpid(p1, &st, 0) < 0 && errno == EINTR) {}
+    }
+}
+
+uint32_t hal_web_embed_start(uint32_t w, uint32_t h, uint32_t url_off, uint32_t url_len) {
+    if (w < 320u) w = 320u;
+    if (w > 1920u) w = 1920u;
+    if (h < 200u) h = 200u;
+    if (h > 1080u) h = 1080u;
+
+    char url[256];
+    bool valid_url = false;
+    if (url_off <= sizeof(g_scratch_mem) && url_len <= sizeof(g_scratch_mem) - url_off &&
+        url_len >= 8u && url_len < sizeof(url) - 1u) {
+        valid_url = true;
+        for (uint32_t i = 0; i < url_len; i++) {
+            uint8_t c = g_scratch_mem[url_off + i];
+            if (c < 33u || c > 126u || c == '\'' || c == '"' || c == ';' || c == '|' || c == '$' || c == '`') {
+                valid_url = false; break;
+            }
+            url[i] = (char)c;
+        }
+        if (valid_url) {
+            url[url_len] = '\0';
+            if (strncasecmp(url, "http://", 7) != 0 && strncasecmp(url, "https://", 8) != 0) valid_url = false;
+        }
+    }
+    if (!valid_url) strcpy(url, "https://duckduckgo.com");
+
+    if (g_xvfb_map != NULL) {
+        if (valid_url) {
+            const char *nav[] = { "firefox-esr", "--new-tab", url, NULL };
+            spawn_detached_x11_app(nav);
+        }
+        return 1u;
+    }
+
+    (void)mkdir("/tmp/bloodos-run", 0700);
+    (void)mkdir("/tmp/bloodweb_fb", 0755);
+    unlink("/tmp/bloodweb_fb/Xvfb_screen0");
+
+    char geom[32];
+    snprintf(geom, sizeof(geom), "%ux%ux24", w, h);
+    const char *xvfb_argv[] = { "Xvfb", ":99", "-screen", "0", geom, "-fbdir", "/tmp/bloodweb_fb", "-nolisten", "tcp", NULL };
+    spawn_detached_x11_app(xvfb_argv);
+
+    /* Wait up to 3.0s for Xvfb_screen0 to be fully written & have a valid XWD v7 32bpp header */
+    uint8_t *m = NULL;
+    uint32_t pw = 0, ph = 0, bpl = 0;
+    size_t poff = 0;
+    for (int tries = 0; tries < 60; tries++) {
+        int fd = open("/tmp/bloodweb_fb/Xvfb_screen0", O_RDONLY | O_CLOEXEC);
+        struct stat st;
+        if (fd >= 0 && fstat(fd, &st) == 0 && st.st_size >= 128) {
+            uint8_t hdr[100];
+            if (read(fd, hdr, sizeof(hdr)) == (ssize_t)sizeof(hdr)) {
+                uint32_t hdr_sz  = rd_be32(hdr + 0);
+                uint32_t ver     = rd_be32(hdr + 4);
+                uint32_t tpw     = rd_be32(hdr + 16);
+                uint32_t tph     = rd_be32(hdr + 20);
+                uint32_t bpp     = rd_be32(hdr + 44);
+                uint32_t tbpl    = rd_be32(hdr + 48);
+                uint32_t ncolors = rd_be32(hdr + 76);
+                uint64_t tpoff   = (uint64_t)hdr_sz + (uint64_t)ncolors * 12ULL;
+                uint64_t fsz     = (uint64_t)st.st_size;
+                if (hdr_sz >= 100u && ver == 7u && bpp == 32u &&
+                    tpw > 0u && tpw <= 4096u && tph > 0u && tph <= 4096u &&
+                    (uint64_t)tbpl >= (uint64_t)tpw * 4ULL &&
+                    (tpoff & 3ULL) == 0ULL && (tbpl & 3u) == 0u &&
+                    tpoff <= fsz && (uint64_t)tph * (uint64_t)tbpl <= fsz - tpoff) {
+                    uint8_t *cand = (uint8_t *)mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+                    if (cand != MAP_FAILED) {
+                        m = cand; pw = tpw; ph = tph; bpl = tbpl; poff = (size_t)tpoff;
+                        close(fd);
+                        break;
+                    }
+                }
+            }
+        }
+        if (fd >= 0) close(fd);
+        hal_delay_ms(50);
+    }
+    if (!m) return 0u;
+
+    g_xvfb_map = m;
+    g_xvfb_pix_off = (uint32_t)poff;
+    g_xvfb_w = pw;
+    g_xvfb_h = ph;
+    g_xvfb_bpl = bpl;
+
+    /* Spawn zero-latency XTest input bridge (double-forked so zero zombies) */
+    int pfd[2];
+    if (pipe(pfd) == 0) {
+        pid_t ip1 = fork();
+        if (ip1 == 0) {
+            pid_t ip2 = fork();
+            if (ip2 == 0) {
+                signal(SIGINT, SIG_DFL); signal(SIGQUIT, SIG_DFL); signal(SIGTERM, SIG_DFL); signal(SIGPIPE, SIG_DFL);
+                close(pfd[1]);
+                dup2(pfd[0], STDIN_FILENO);
+                if (pfd[0] > 2) close(pfd[0]);
+                int dn = open("/dev/null", O_WRONLY);
+                if (dn >= 0) { dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
+                execl("/usr/local/bin/bloodweb-input", "bloodweb-input", (char *)NULL);
+                _exit(127);
+            }
+            _exit(0);
+        }
+        close(pfd[0]);
+        if (ip1 > 0) {
+            int st2 = 0;
+            while (waitpid(ip1, &st2, 0) < 0 && errno == EINTR) {}
+            int fl = fcntl(pfd[1], F_GETFL, 0);
+            if (fl >= 0) (void)fcntl(pfd[1], F_SETFL, fl | O_NONBLOCK);
+            (void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+            g_web_in_fd = pfd[1];
+        } else {
+            close(pfd[1]);
+        }
+    }
+
+    /* Launch Firefox ESR frameless kiosk filling the exact BloodWeb viewport */
+    char ws[16], hs[16];
+    snprintf(ws, sizeof(ws), "%u", w);
+    snprintf(hs, sizeof(hs), "%u", h);
+    const char *ff[] = { "firefox-esr", "--kiosk", "--width", ws, "--height", hs, url, NULL };
+    spawn_detached_x11_app(ff);
+    return 1u;
+}
+
+uint32_t hal_web_embed_active(void) {
+    return (g_xvfb_map != NULL) ? 1u : 0u;
+}
+
+void hal_web_embed_blit(uint32_t dst_x, uint32_t dst_y, uint32_t dst_w, uint32_t dst_h) {
+    if (!g_xvfb_map || dst_x >= g_fb_w || dst_y >= g_fb_h || dst_w == 0u || dst_h == 0u) return;
+    uint32_t cw = dst_w;
+    if (cw > g_xvfb_w) cw = g_xvfb_w;
+    if (cw > g_fb_w - dst_x) cw = g_fb_w - dst_x;
+    uint32_t ch = dst_h;
+    if (ch > g_xvfb_h) ch = g_xvfb_h;
+    if (ch > g_fb_h - dst_y) ch = g_fb_h - dst_y;
+
+    const uint8_t *src_base = g_xvfb_map + g_xvfb_pix_off;
+    for (uint32_t y = 0; y < ch; y++) {
+        const uint32_t *srow = (const uint32_t *)(src_base + (size_t)y * (size_t)g_xvfb_bpl);
+        uint32_t *drow = g_backbuf + (size_t)(dst_y + y) * (size_t)g_fb_w + dst_x;
+        for (uint32_t x = 0; x < cw; x++) {
+            drow[x] = srow[x] & 0x00FFFFFFu;
+        }
+    }
+}
+
+void hal_web_embed_mouse(uint32_t type, uint32_t x, uint32_t y, uint32_t btn) {
+    if (g_web_in_fd < 0) return;
+    struct { uint32_t type; int32_t a; int32_t b; uint32_t c; } pkt;
+    pkt.type = type;
+    pkt.a = (int32_t)x;
+    pkt.b = (int32_t)y;
+    pkt.c = btn;
+    (void)write(g_web_in_fd, &pkt, sizeof(pkt));
+}
+
+void hal_web_embed_key(uint32_t key) {
+    if (g_web_in_fd < 0) return;
+    struct { uint32_t type; int32_t a; int32_t b; uint32_t c; } pkt;
+    pkt.type = 3u;
+    pkt.a = (int32_t)key;
+    pkt.b = 0;
+    pkt.c = 0u;
+    (void)write(g_web_in_fd, &pkt, sizeof(pkt));
 }
 
 uint32_t hal_wifi_ssid_count(void) { return g_wifi_ap_count; }

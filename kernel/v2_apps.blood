@@ -1360,7 +1360,16 @@ fn web_tb_at(p: Pane, mx: u32, my: u32) -> u32 {
 
 fn web_full_btn_rect(p: Pane) -> Rect needs { Hal } {
     if Hal.net_is_wifi() == 0 || p.cw < 640 { return rect_new(0, 0, 0, 0) }
-    rect_new(p.cx + p.cw - 88, p.cy, 88, 24)
+    rect_new(p.cx + p.cw - 92, p.cy, 92, 24)
+}
+
+fn web_viewport_rect(p: Pane, os: OsState) -> Rect {
+    let by: u32 = p.cy + 62
+    let vy: u32 = if os.web_find_open != 0 { by + 54 } else { by + 28 }
+    let top_used: u32 = if vy >= p.cy { vy - p.cy } else { 0 }
+    let vh: u32 = if p.ch > top_used + 40 { p.ch - top_used } else { 120 }
+    if p.cw <= 8 || vh <= 8 { return rect_new(0, 0, 0, 0) }
+    rect_new(p.cx + 2, vy + 2, p.cw - 4, vh - 4)
 }
 
 fn web_bm_rect(p: Pane, bi: u32) -> Rect {
@@ -1527,9 +1536,10 @@ fn draw_web_v5_body(p: Pane, mut app: AppV2State, mut os: OsState, th: Theme) ne
     }
     let fbr: Rect = web_full_btn_rect(p)
     if fbr.w > 0 {
-        Hal.fill_rounded_rect(fbr.x, fbr.y, fbr.w, fbr.h, 8, th.card_bg)
-        Hal.draw_rounded_border(fbr.x, fbr.y, fbr.w, fbr.h, 8, th.ok_col)
-        draw_text_center(fbr.x, fbr.w, fbr.y + 4, "Full Web", th.ok_col, 1)
+        let live_on: bool = (os.web_embed_on != 0 && Hal.web_embed_active() != 0)
+        Hal.fill_rounded_rect(fbr.x, fbr.y, fbr.w, fbr.h, 8, if live_on { th.ok_col } else { th.card_bg })
+        if !live_on { Hal.draw_rounded_border(fbr.x, fbr.y, fbr.w, fbr.h, 8, th.ok_col) }
+        draw_text_center(fbr.x, fbr.w, fbr.y + 4, if live_on { "Live: ON" } else { "Live Web" }, if live_on { 0x09090B } else { th.ok_col }, 1)
     }
 
     // Row 1: Browser Toolbar: [<] [>] [reload] [home] [URL] [Go] [reader] [save] [bookmark] [find] [^] [v]
@@ -1614,6 +1624,14 @@ fn draw_web_v5_body(p: Pane, mut app: AppV2State, mut os: OsState, th: Theme) ne
     let is_rd: bool = (app.web_reader_mode != 0)
     Hal.fill_rounded_rect(vx, vy, vw, vh, 10, if is_rd { th.bg_void } else { th.card_bg })
     Hal.draw_rounded_border(vx, vy, vw, vh, 10, th.border_dim)
+
+    if os.web_embed_on != 0 && Hal.web_embed_active() != 0 {
+        let vr: Rect = web_viewport_rect(p, os)
+        if vr.w > 0 && vr.h > 0 {
+            Hal.web_embed_blit(vr.x, vr.y, vr.w, vr.h)
+        }
+        return
+    }
 
     let rd_margin: u32 = if is_rd {
         if vw > 720 { (vw - 640) / 2 } else if vw > 200 { 44 } else { 18 }
@@ -1899,8 +1917,17 @@ fn web_v5_handle_click(mx: u32, my: u32, p0: Pane, mut app: AppV2State, mut os: 
             if web_v5_tab_new(mut app, mut os) { return V2_ACT_REDRAW_PANE }
         }
         if rect_hit(web_full_btn_rect(p0), mx, my) {
-            let _ = Hal.launch_browser(WEB_URL_BUF, os.web_url_len)
-            return V2_ACT_REDRAW_ALL
+            if os.web_embed_on != 0 {
+                os.web_embed_on = 0
+            } else {
+                os.web_find_open = 0
+                os.web_url_focus = 0
+                let vr: Rect = web_viewport_rect(p0, os)
+                if vr.w > 0 && vr.h > 0 && Hal.web_embed_start(vr.w, vr.h, WEB_URL_BUF, os.web_url_len) != 0 {
+                    os.web_embed_on = 1
+                }
+            }
+            return V2_ACT_REDRAW_PANE
         }
         return V2_ACT_NONE
     }
@@ -1937,6 +1964,11 @@ fn web_v5_handle_click(mx: u32, my: u32, p0: Pane, mut app: AppV2State, mut os: 
             return V2_ACT_REDRAW_PANE
         } else if k == 5 {
             os.web_url_focus = 0
+            if os.web_embed_on != 0 && Hal.web_embed_active() != 0 {
+                let vr: Rect = web_viewport_rect(p0, os)
+                let _ = Hal.web_embed_start(vr.w, vr.h, WEB_URL_BUF, os.web_url_len)
+                return V2_ACT_REDRAW_PANE
+            }
             web_hist_push(mut os)
             web_v5_load_current(mut os)
             web_v5_tab_save_current(app, os)
@@ -1958,9 +1990,19 @@ fn web_v5_handle_click(mx: u32, my: u32, p0: Pane, mut app: AppV2State, mut os: 
             os.web_url_focus = 0
             return V2_ACT_REDRAW_PANE
         } else if k == 10 {
+            if os.web_embed_on != 0 && Hal.web_embed_active() != 0 {
+                let vr: Rect = web_viewport_rect(p0, os)
+                Hal.web_embed_mouse(2, vr.w / 2, vr.h / 2, 4)
+                return V2_ACT_NONE
+            }
             os.web_scroll = if os.web_scroll >= 80 { os.web_scroll - 80 } else { 0 }
             return V2_ACT_REDRAW_PANE
         } else if k == 11 {
+            if os.web_embed_on != 0 && Hal.web_embed_active() != 0 {
+                let vr: Rect = web_viewport_rect(p0, os)
+                Hal.web_embed_mouse(2, vr.w / 2, vr.h / 2, 5)
+                return V2_ACT_NONE
+            }
             if os.web_scroll + 80 <= 8000 { os.web_scroll += 80 }
             return V2_ACT_REDRAW_PANE
         }
@@ -1993,6 +2035,18 @@ fn web_v5_handle_click(mx: u32, my: u32, p0: Pane, mut app: AppV2State, mut os: 
         os.web_url_focus = 0
         return V2_ACT_REDRAW_PANE
     }
+    // Embedded Live Browser clicks inside viewport
+    if os.web_embed_on != 0 && Hal.web_embed_active() != 0 {
+        let vr: Rect = web_viewport_rect(p0, os)
+        if rect_hit(vr, mx, my) {
+            let need_r: bool = (os.web_url_focus != 0)
+            os.web_url_focus = 0
+            Hal.web_embed_mouse(2, mx - vr.x, my - vr.y, 1)
+            return if need_r { V2_ACT_REDRAW_PANE } else { V2_ACT_NONE }
+        }
+        return V2_ACT_NONE
+    }
+
     // Clickable HTML links
     let redrawn: bool = false
     if os.web_url_focus != 0 { os.web_url_focus = 0; redrawn = true }
@@ -2091,6 +2145,11 @@ fn web_v5_handle_key(key: u32, p0: Pane, mut app: AppV2State, mut os: OsState) -
     if os.web_url_focus != 0 {
         if key == 10 {
             os.web_url_focus = 0
+            if os.web_embed_on != 0 && Hal.web_embed_active() != 0 {
+                let vr: Rect = web_viewport_rect(p0, os)
+                let _ = Hal.web_embed_start(vr.w, vr.h, WEB_URL_BUF, os.web_url_len)
+                return V2_ACT_REDRAW_PANE
+            }
             web_hist_push(mut os)
             web_v5_load_current(mut os)
             web_v5_tab_save_current(app, os)
@@ -2141,6 +2200,11 @@ fn web_v5_handle_key(key: u32, p0: Pane, mut app: AppV2State, mut os: OsState) -
                 return V2_ACT_REDRAW_PANE
             }
         }
+        return V2_ACT_NONE
+    }
+
+    if os.web_embed_on != 0 && Hal.web_embed_active() != 0 {
+        Hal.web_embed_key(key)
         return V2_ACT_NONE
     }
 
