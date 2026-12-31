@@ -257,7 +257,7 @@ struct OsState {
     web_find_open: u32
     web_find_len: u32
     web_find_hits: u32
-    hover_bar: u32     // 0=none, 1..5=WS, 6=B, 7=KM, 8=Tile, 9=Theme, 10=Lock, 12=Power, 13=Vol, 14=WiFi
+    hover_bar: u32     // 0=none, 1..5=WS, 6=Mark, 7=KM, 8=Tile, 9=Theme, 12=Power, 13=Vol, 14=WiFi, 15=Bat, 16=Apps, 17=Clock
     toast_id: u32      // 0=none, 1..25=message id
     toast_ttl: u32     // seconds remaining
     clip_len: u32      // clipboard bytes (0..256)
@@ -277,42 +277,242 @@ struct OsState {
     notif_head: u32    // 0..15 notification ring write slot
     notif_count: u32   // 0..16 stored notifications
     win_open: u32      // 9-bit mask of open windows (bits 0..8, 0x1FF = all open)
+    hover_dock: u32    // 0=none, 1..9 = hovered dock item
+    hover_dash: u32    // 0=none, 1..4 = hovered empty-desktop tile
 }
 
 fn get_theme(id: u32) -> Theme {
     if id == 1 {
+        // Nordic Slate
         Theme {
-            id: 1, bg_void: 0x13161C, bar_bg: 0x1A1E26, win_bg: 0x181B22, win_title: 0x20242E,
-            card_bg: 0x212631, border_dim: 0x323846, accent: 0xE06C75, accent_hi: 0xFF8A93,
-            accent_dim: 0x5C2C33, pill_act: 0x3C2228, text_main: 0xD8DEE9, text_dim: 0x8892A4,
-            ok_col: 0x98C379, warn_col: 0xE5C07B, info_col: 0x61AFEF
+            id: 1, bg_void: 0x161A21, bar_bg: 0x1F242E, win_bg: 0x1E232C, win_title: 0x252B36,
+            card_bg: 0x2C3340, border_dim: 0x3D4554, accent: 0xC95361, accent_hi: 0xF08A94,
+            accent_dim: 0x51303A, pill_act: 0x3A2D36, text_main: 0xE5E9F0, text_dim: 0x95A0B3,
+            ok_col: 0xA3D58B, warn_col: 0xEBCB8B, info_col: 0x88C0D0
         }
     } else if id == 2 {
+        // Midnight Indigo
         Theme {
-            id: 2, bg_void: 0x0D0E17, bar_bg: 0x131524, win_bg: 0x121420, win_title: 0x191C2C,
-            card_bg: 0x1A1D2E, border_dim: 0x2E334D, accent: 0xF7768E, accent_hi: 0xFF9DB0,
-            accent_dim: 0x5E283D, pill_act: 0x3B1D30, text_main: 0xC0CAF5, text_dim: 0x7982A9,
-            ok_col: 0x73DACA, warn_col: 0xE0AF68, info_col: 0x7AA2F7
+            id: 2, bg_void: 0x0B0C18, bar_bg: 0x13162A, win_bg: 0x121427, win_title: 0x191C33,
+            card_bg: 0x20243F, border_dim: 0x30355A, accent: 0x6D5DF5, accent_hi: 0xA196FF,
+            accent_dim: 0x2E2866, pill_act: 0x252150, text_main: 0xE4E6FA, text_dim: 0x8E93BD,
+            ok_col: 0x5EE0B5, warn_col: 0xF5C26B, info_col: 0x6CB6FF
         }
     } else if id == 3 {
+        // Crimson Frost (light)
         Theme {
-            id: 3, bg_void: 0x0A0806, bar_bg: 0x14100B, win_bg: 0x120F0B, win_title: 0x1B1610,
-            card_bg: 0x1A150F, border_dim: 0x3B2D18, accent: 0xF59E0B, accent_hi: 0xFBBF24,
-            accent_dim: 0x6B4308, pill_act: 0x3E280A, text_main: 0xFEF3C7, text_dim: 0xA89068,
-            ok_col: 0x84CC16, warn_col: 0xF97316, info_col: 0x38BDF8
+            id: 3, bg_void: 0xE4E7ED, bar_bg: 0xF5F6F9, win_bg: 0xFBFBFD, win_title: 0xEEF0F4,
+            card_bg: 0xE8EBF1, border_dim: 0xC9CED8, accent: 0xC8102E, accent_hi: 0x9E0B24,
+            accent_dim: 0xF2C4CC, pill_act: 0xF8DDE2, text_main: 0x1C1F26, text_dim: 0x5E6573,
+            ok_col: 0x12895A, warn_col: 0xB06A00, info_col: 0x0A6FBA
         }
     } else {
+        // Blood Dark
         Theme {
-            id: 0, bg_void: 0x0A0A0A, bar_bg: 0x110F10, win_bg: 0x111011, win_title: 0x191517,
-            card_bg: 0x171416, border_dim: 0x331922, accent: 0xDC1F3A, accent_hi: 0xFF3B57,
-            accent_dim: 0x5A2236, pill_act: 0x3E0E1C, text_main: 0xE3E1DD, text_dim: 0x8A8A8A,
-            ok_col: 0x34D399, warn_col: 0xE5A93B, info_col: 0x67C5E8
+            id: 0, bg_void: 0x0B0A0C, bar_bg: 0x15131A, win_bg: 0x131116, win_title: 0x1B181F,
+            card_bg: 0x221E27, border_dim: 0x342D38, accent: 0xE0243F, accent_hi: 0xFF4D66,
+            accent_dim: 0x5A1A28, pill_act: 0x3A1420, text_main: 0xECE8EA, text_dim: 0x9A9299,
+            ok_col: 0x3DD68C, warn_col: 0xF2B544, info_col: 0x5CC8F0
         }
     }
 }
 
 fn theme_name(id: u32) -> str {
-    if id == 1 { "Bloodmoon" } else if id == 2 { "TokyoRed" } else if id == 3 { "Amber" } else { "Obsidian" }
+    if id == 1 { "Nordic Slate" } else if id == 2 { "Midnight Indigo" } else if id == 3 { "Crimson Frost" } else { "Blood Dark" }
+}
+
+// ---- v2.2 Design System Helpers (shared by every surface) ----
+
+struct Rect {
+    x: u32
+    y: u32
+    w: u32
+    h: u32
+}
+
+fn rect_new(x: u32, y: u32, w: u32, h: u32) -> Rect { Rect { x: x, y: y, w: w, h: h } }
+
+// Half-open hit test: x in [r.x, r.x + r.w), y in [r.y, r.y + r.h). Zero-size rects never hit.
+fn rect_hit(r: Rect, mx: u32, my: u32) -> bool {
+    r.w > 0 && r.h > 0 && mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + r.h
+}
+
+// 1px top sheen on dark themes only (invisible on the light theme)
+fn top_highlight(x: u32, y: u32, w: u32, r: u32, th: Theme) needs { Hal } {
+    if th.id == 3 || w <= r * 2 { return }
+    Hal.blend_rect(x + r, y, w - r * 2, 1, 0xFFFFFF, 20)
+}
+
+fn text_px(s: str, scale: u32) -> u32 { s.len().to_u32() * 8 * scale }
+
+// Horizontally centre a string inside [x, x+w)
+fn draw_text_center(x: u32, w: u32, y: u32, s: str, fg: u32, scale: u32) needs { Hal } {
+    let tw: u32 = text_px(s, scale)
+    let ox: u32 = if w > tw { (w - tw) / 2 } else { 0 }
+    draw_text_trans(x + ox, y, s, fg, scale)
+}
+
+fn digits_u64(v: u64) -> u32 {
+    let n: u32 = 1
+    let t: u64 = v
+    while (t >= 10) { t = t / 10; n += 1 }
+    n
+}
+
+fn month_abbr(m: u32) -> str {
+    if m == 1 { "Jan" } else if m == 2 { "Feb" } else if m == 3 { "Mar" } else if m == 4 { "Apr" }
+    else if m == 5 { "May" } else if m == 6 { "Jun" } else if m == 7 { "Jul" } else if m == 8 { "Aug" }
+    else if m == 9 { "Sep" } else if m == 10 { "Oct" } else if m == 11 { "Nov" } else { "Dec" }
+}
+
+fn month_name(m: u32) -> str {
+    if m == 1 { "January" } else if m == 2 { "February" } else if m == 3 { "March" } else if m == 4 { "April" }
+    else if m == 5 { "May" } else if m == 6 { "June" } else if m == 7 { "July" } else if m == 8 { "August" }
+    else if m == 9 { "September" } else if m == 10 { "October" } else if m == 11 { "November" } else { "December" }
+}
+
+fn weekday_name(d: u32) -> str {
+    if d == 0 { "Sunday" } else if d == 1 { "Monday" } else if d == 2 { "Tuesday" } else if d == 3 { "Wednesday" }
+    else if d == 4 { "Thursday" } else if d == 5 { "Friday" } else { "Saturday" }
+}
+
+// Sakamoto day-of-week (0=Sun..6=Sat); underflow-safe for all u32 years
+fn day_of_week(year: u32, month: u32, day: u32) -> u32 {
+    let y: u32 = if month < 3 && year > 0 { year - 1 } else { year }
+    let t: u32 = if month == 1 { 0 } else if month == 2 { 3 } else if month == 3 { 2 }
+        else if month == 4 { 5 } else if month == 5 { 0 } else if month == 6 { 3 }
+        else if month == 7 { 5 } else if month == 8 { 1 } else if month == 9 { 4 }
+        else if month == 10 { 6 } else if month == 11 { 2 } else { 4 }
+    (y - y / 100 + y / 4 + y / 400 + t + day) % 7
+}
+
+fn greeting_text(hr: u32) -> str {
+    if hr >= 5 && hr <= 11 { "Good morning" }
+    else if hr >= 12 && hr <= 17 { "Good afternoon" }
+    else if hr >= 18 && hr <= 21 { "Good evening" }
+    else { "Good night" }
+}
+
+// Latest telemetry sample as a 0..100 CPU load figure
+fn cpu_load_pct(os: OsState) -> u32 needs { Hal } {
+    let idx: u32 = (os.telem_head + 31) & 31
+    let s: u32 = Hal.mem_read(TELEM_BASE + idx) & 255
+    (s * 100) / 255
+}
+
+// Wi-Fi strength 0..4 bars for the status glyph (4 when link up without scan data)
+fn wifi_bars_level() -> u32 needs { Hal } {
+    if Hal.net_link_up() == 0 { return 0 }
+    4
+}
+
+// Signal-bar glyph: 4 bars of heights 4/7/10/13, 3px wide, 5px pitch, bottoms aligned at `base_y`
+fn draw_signal_bars(x: u32, base_y: u32, lit: u32, s: u32, col_on: u32, col_off: u32) needs { Hal } {
+    for k in 0..4 {
+        let kk: u32 = k.to_u32()
+        let hk: u32 = (4 + kk * 3) * s
+        let top: u32 = if base_y >= hk { base_y - hk } else { 0 }
+        Hal.fill_rect(x + kk * 5 * s, top, 3 * s, hk, if kk < lit { col_on } else { col_off })
+    }
+}
+
+// Geometric 16x16 app icons (scaled by s). ids: 0 Term, 1 Monitor, 2 Files, 3 Editor,
+// 4 Devices, 5 Memory, 6 Calc, 7 Clock, 8 Web, 9 Wi-Fi
+fn draw_app_icon(id: u32, x: u32, y: u32, s: u32, c: u32) needs { Hal } {
+    if s == 0 { return }
+    if id == 0 {
+        Hal.draw_rounded_border(x, y + 1 * s, 16 * s, 14 * s, 3 * s, c)
+        Hal.fill_rect(x + 4 * s, y + 5 * s, 2 * s, 2 * s, c)
+        Hal.fill_rect(x + 6 * s, y + 7 * s, 2 * s, 2 * s, c)
+        Hal.fill_rect(x + 4 * s, y + 9 * s, 2 * s, 2 * s, c)
+        Hal.fill_rect(x + 9 * s, y + 10 * s, 4 * s, 2 * s, c)
+    } else if id == 1 {
+        Hal.fill_rect(x + 1 * s, y + 9 * s, 4 * s, 6 * s, c)
+        Hal.fill_rect(x + 6 * s, y + 4 * s, 4 * s, 11 * s, c)
+        Hal.fill_rect(x + 11 * s, y + 7 * s, 4 * s, 8 * s, c)
+        Hal.fill_rect(x, y + 15 * s, 16 * s, 1 * s, c)
+    } else if id == 2 {
+        Hal.fill_rounded_rect(x + 1 * s, y + 2 * s, 7 * s, 4 * s, 1 * s, c)
+        Hal.fill_rounded_rect(x + 1 * s, y + 4 * s, 14 * s, 11 * s, 2 * s, c)
+    } else if id == 3 {
+        Hal.draw_rect(x + 3 * s, y + 1 * s, 11 * s, 14 * s, c)
+        if s > 1 { Hal.draw_rect(x + 3 * s + 1, y + 1 * s + 1, 11 * s - 2, 14 * s - 2, c) }
+        Hal.fill_rect(x + 5 * s, y + 4 * s, 7 * s, 1 * s, c)
+        Hal.fill_rect(x + 5 * s, y + 7 * s, 7 * s, 1 * s, c)
+        Hal.fill_rect(x + 5 * s, y + 10 * s, 5 * s, 1 * s, c)
+    } else if id == 4 {
+        Hal.fill_rounded_rect(x + 4 * s, y + 4 * s, 8 * s, 8 * s, 1 * s, c)
+        for k in 0..3 {
+            let kk: u32 = k.to_u32()
+            Hal.fill_rect(x + (5 + kk * 3) * s, y + 1 * s, 1 * s, 2 * s, c)
+            Hal.fill_rect(x + (5 + kk * 3) * s, y + 13 * s, 1 * s, 2 * s, c)
+            Hal.fill_rect(x + 1 * s, y + (5 + kk * 3) * s, 2 * s, 1 * s, c)
+            Hal.fill_rect(x + 13 * s, y + (5 + kk * 3) * s, 2 * s, 1 * s, c)
+        }
+    } else if id == 5 {
+        Hal.draw_rect(x + 1 * s, y + 4 * s, 14 * s, 8 * s, c)
+        if s > 1 { Hal.draw_rect(x + 1 * s + 1, y + 4 * s + 1, 14 * s - 2, 8 * s - 2, c) }
+        Hal.fill_rect(x + 3 * s, y + 6 * s, 2 * s, 4 * s, c)
+        Hal.fill_rect(x + 7 * s, y + 6 * s, 2 * s, 4 * s, c)
+        Hal.fill_rect(x + 11 * s, y + 6 * s, 2 * s, 4 * s, c)
+        for k in 0..5 {
+            let kk: u32 = k.to_u32()
+            Hal.fill_rect(x + (2 + kk * 3) * s, y + 12 * s, 1 * s, 2 * s, c)
+        }
+    } else if id == 6 {
+        Hal.draw_rounded_border(x + 2 * s, y, 12 * s, 16 * s, 2 * s, c)
+        Hal.fill_rect(x + 4 * s, y + 2 * s, 8 * s, 3 * s, c)
+        for r in 0..3 {
+            for cc in 0..3 {
+                let rr: u32 = r.to_u32()
+                let ci: u32 = cc.to_u32()
+                Hal.fill_rect(x + (4 + ci * 3) * s, y + (7 + rr * 3) * s, 2 * s, 2 * s, c)
+            }
+        }
+    } else if id == 7 {
+        Hal.draw_rounded_border(x + 1 * s, y + 1 * s, 14 * s, 14 * s, 7 * s - 1, c)
+        Hal.fill_rect(x + 7 * s, y + 4 * s, 2 * s, 5 * s, c)
+        Hal.fill_rect(x + 7 * s, y + 8 * s, 4 * s, 2 * s, c)
+    } else if id == 8 {
+        Hal.draw_rounded_border(x + 1 * s, y + 1 * s, 14 * s, 14 * s, 7 * s - 1, c)
+        Hal.fill_rect(x + 2 * s, y + 7 * s, 12 * s, 1 * s, c)
+        Hal.draw_rounded_border(x + 5 * s, y + 1 * s, 6 * s, 14 * s, 3 * s - 1, c)
+    } else {
+        draw_signal_bars(x + 1 * s, y + 15 * s, 4, s, c, c)
+    }
+}
+
+// Clears a square glyph cell then draws the power symbol (ring with gap + stem)
+fn draw_power_glyph(x: u32, y: u32, s: u32, c: u32, bg: u32) needs { Hal } {
+    if s == 0 { return }
+    Hal.draw_rounded_border(x, y + 3 * s, 12 * s, 12 * s, 6 * s - 1, c)
+    Hal.fill_rect(x + 4 * s, y + 2 * s, 4 * s, 3 * s, bg)
+    Hal.fill_rect(x + 5 * s, y, 2 * s, 8 * s, c)
+}
+
+// X glyph built from 2x2 diagonal steps, 9x9 footprint (scaled)
+fn draw_x_glyph(x: u32, y: u32, s: u32, c: u32) needs { Hal } {
+    for i in 0..8 {
+        let ii: u32 = i.to_u32()
+        Hal.fill_rect(x + ii * s, y + ii * s, 2 * s, 2 * s, c)
+        Hal.fill_rect(x + (7 - ii) * s, y + ii * s, 2 * s, 2 * s, c)
+    }
+}
+
+// Blood-drop BloodOS mark inside a 26x26 rounded tile
+fn draw_blood_mark(x: u32, y: u32, bg: u32, fg: u32, th: Theme) needs { Hal } {
+    Hal.fill_rounded_rect(x, y, 26, 26, 7, bg)
+    if th.id != 3 { Hal.blend_rounded_rect(x, y, 26, 13, 7, 0xFFFFFF, 22) }
+    draw_drop(x + 8, y + 5, 1, fg)
+}
+
+// Blood drop glyph: 10s x 17s bounding box at (x0, y0)
+fn draw_drop(x0: u32, y0: u32, s: u32, c: u32) needs { Hal } {
+    Hal.fill_rect(x0 + 4 * s, y0, 2 * s, 2 * s, c)
+    Hal.fill_rect(x0 + 3 * s, y0 + 2 * s, 4 * s, 2 * s, c)
+    Hal.fill_rect(x0 + 2 * s, y0 + 4 * s, 6 * s, 2 * s, c)
+    Hal.fill_rect(x0 + 1 * s, y0 + 6 * s, 8 * s, 2 * s, c)
+    Hal.fill_rounded_rect(x0, y0 + 7 * s, 10 * s, 10 * s, 4 * s, c)
 }
 
 fn disk_mode_short(m: u32) -> str {
@@ -564,12 +764,12 @@ fn fs_first_used() -> u32 needs { Hal } {
 
 fn fs_init_seed() needs { Hal } {
     for i in 0..FS_MAX_FILES { Hal.mem_write(FS_META_BASE + i * 64, 0) }
-    let _ = fs_create_str("README.md", "# BloodOS v2.0.0\n\nFlagship bare-metal x86_64 OS written in Blood.\nZero heap | Native AHCI SATA | BloodFS v2 | BloodWeb | Wi-Fi!\n\nWorkspaces (F1-F5):\n- F1 DEV:   Scrolling Terminal (Tab complete, PgUp/PgDn) + Monitor\n- F2 FILE:  BloodFS v2 (32x4KB) + Syntax-Highlighted Cursor Editor\n- F3 HW:    PCI Vendor/Device Inspector + Limine Memory Map\n- F4 TOOL:  Calculator + Clock, Calendar & Brightness Slider\n- F5 WEB:   BloodWeb HTML Browser (blood:// + file:// + http://)\n\nShortcuts: F6 Split | F7 Full | F8 Launcher | F10 Power | F12 Shot")
-    let _ = fs_create_str("index.html", "<h1>BloodOS v2.0.0</h1>\n<p>Flagship bare-metal x86_64 OS written <b>100% in Blood</b>, stored on your <b>500 GB SATA HDD</b> inside BloodFS v2.</p>\n<hr>\n<h2>v2.0.0 Highlights</h2>\n<ul><li>Wi-Fi Network Switcher modal, Volume pill &amp; BloodSynth chime (<code>synth</code>)</li><li>Right-click context menu, F10 Power modal &amp; F12 Screenshots</li><li>Live wallpaper modes (<code>wp</code>) &amp; split-pane ratio toggle (<code>F6</code> / <code>split</code>)</li><li>Syntax-highlighted Cursor Editor, Calendar &amp; BloodWeb Browser</li></ul>\n<hr>\n<p>Links: <a href=\"blood://home\">Home</a> | <a href=\"blood://sys\">Hardware</a> | <a href=\"blood://files\">Files</a> | <a href=\"blood://docs\">Manual</a></p>")
-    let _ = fs_create_str("notes.txt", "BloodOS v2.0.0 Release Notes\n----------------------------\n- Wi-Fi Network Switcher modal & Audio Volume pill\n- BloodSynth 5-note chime ('synth') & F12 Screenshots\n- Right-click context menu & F10 Power modal\n- Live wallpaper modes ('wp') & Split-pane ratios ('F6'/'split')\n- Syntax highlighting, Calendar & BloodWeb")
-    let _ = fs_create_str("hello.blood", "namespace hello\n\n// Bare-metal Blood v2.0.0!\npub fn main() -> u32 {\n    let msg: str = \"Hello BloodOS!\"\n    let answer: u32 = 42\n    if answer == 42 {\n        return 0\n    }\n    1\n}")
-    let _ = fs_create_str("demo.bs", "# BloodScript Demo\necho Running BloodScript v2.0.0!\nbeep 660\nsleep 120\nbeep 880\necho Done! Try 'synth', 'wp', 'wifi', or 'open https://example.com'")
-    let _ = fs_create_str("sys.conf", "hostname=bloodlaptop\nversion=2.0.0\ntheme=obsidian\nlayout=tiled\narch=x86_64\ndisk=ahci\ntz=UTC+1\nbrightness=100\nheap=0")
+    let _ = fs_create_str("README.md", "# BloodOS v2.2.0\n\nFlagship bare-metal x86_64 OS written in Blood.\nZero heap | Native AHCI SATA | BloodFS v2 | BloodWeb | Wi-Fi!\n\nWorkspaces (F1-F5):\n- F1 DEV:   Scrolling Terminal (Tab complete, PgUp/PgDn) + Monitor\n- F2 FILE:  BloodFS v2 (32x4KB) + Syntax-Highlighted Cursor Editor\n- F3 HW:    PCI Vendor/Device Inspector + Limine Memory Map\n- F4 TOOL:  Calculator + Clock, Calendar & Brightness Slider\n- F5 WEB:   BloodWeb HTML Browser (blood:// + file:// + http://)\n\nShortcuts: F6 Split | F7 Full | F8 Launcher | F10 Power | F12 Shot")
+    let _ = fs_create_str("index.html", "<h1>BloodOS v2.2.0</h1>\n<p>Flagship bare-metal x86_64 OS written <b>100% in Blood</b>, stored on your <b>500 GB SATA HDD</b> inside BloodFS v2.</p>\n<hr>\n<h2>v2.2.0 Highlights</h2>\n<ul><li>Wi-Fi Network Switcher modal, Volume pill &amp; BloodSynth chime (<code>synth</code>)</li><li>Right-click context menu, F10 Power modal &amp; F12 Screenshots</li><li>Live wallpaper modes (<code>wp</code>) &amp; split-pane ratio toggle (<code>F6</code> / <code>split</code>)</li><li>Syntax-highlighted Cursor Editor, Calendar &amp; BloodWeb Browser</li></ul>\n<hr>\n<p>Links: <a href=\"blood://home\">Home</a> | <a href=\"blood://sys\">Hardware</a> | <a href=\"blood://files\">Files</a> | <a href=\"blood://docs\">Manual</a></p>")
+    let _ = fs_create_str("notes.txt", "BloodOS v2.2.0 Release Notes\n----------------------------\n- Wi-Fi Network Switcher modal & Audio Volume pill\n- BloodSynth 5-note chime ('synth') & F12 Screenshots\n- Right-click context menu & F10 Power modal\n- Live wallpaper modes ('wp') & Split-pane ratios ('F6'/'split')\n- Syntax highlighting, Calendar & BloodWeb")
+    let _ = fs_create_str("hello.blood", "namespace hello\n\n// Bare-metal Blood v2.2.0!\npub fn main() -> u32 {\n    let msg: str = \"Hello BloodOS!\"\n    let answer: u32 = 42\n    if answer == 42 {\n        return 0\n    }\n    1\n}")
+    let _ = fs_create_str("demo.bs", "# BloodScript Demo\necho Running BloodScript v2.2.0!\nbeep 660\nsleep 120\nbeep 880\necho Done! Try 'synth', 'wp', 'wifi', or 'open https://example.com'")
+    let _ = fs_create_str("sys.conf", "hostname=bloodlaptop\nversion=2.2.0\ntheme=blood-dark\nlayout=tiled\narch=x86_64\ndisk=ahci\ntz=UTC+1\nbrightness=100\nheap=0")
 }
 
 // ---- Boot Splash v2 (Live Hardware Boot Checklist) ----
@@ -583,12 +783,14 @@ fn draw_boot_splash(w: u32, h: u32, th: Theme) needs { Hal } {
 
     Hal.blend_rounded_rect(bx - 14, by - 14, 108, 108, 28, th.accent, 34)
     Hal.blend_rounded_rect(bx - 6, by - 6, 92, 92, 22, th.accent, 60)
-    draw_blood_badge(bx, by, 80, 18, 3, th.accent)
+    Hal.fill_rounded_rect(bx, by, 80, 80, 18, th.accent)
+    if th.id != 3 { Hal.blend_rounded_rect(bx, by, 80, 40, 18, 0xFFFFFF, 22) }
+    draw_drop(bx + 25, by + 14, 3, 0xFFFFFF)
 
     let tx: u32 = if cx > 84 { cx - 84 } else { 16 }
     draw_text_trans(tx, by + 98, "BloodOS", th.text_main, 3)
     let sx: u32 = if cx > 120 { cx - 120 } else { 16 }
-    draw_text_trans(sx, by + 150, "v2.0.0  |  Bare-Metal Blood OS", th.text_dim, 1)
+    draw_text_trans(sx, by + 150, "v2.2.0  |  Bare-Metal Blood OS", th.text_dim, 1)
 
     let bar_w: u32 = 280
     let bar_x: u32 = if cx > 140 { cx - 140 } else { 16 }
@@ -651,6 +853,8 @@ fn split_mode_name(m: u32) -> str {
 
 fn draw_wallpaper_layer(w: u32, h: u32, os: OsState, th: Theme) needs { Hal } {
     Hal.draw_wallpaper(th.id)
+    // Crimson Frost (light): frost the HAL wallpaper with the same tint restore_bar_bg uses
+    if th.id == 3 { Hal.blend_rect(0, 0, w, h, LIGHT_TINT, LIGHT_TINT_A) }
     if w < 64 || h < 80 { return }
     if os.wp_mode == 1 {
         // Starfield: deterministic overflow-safe stars below top bar (y >= 54)
@@ -753,8 +957,9 @@ fn split_toggle_x(w: u32, h: u32, os: OsState) -> u32 {
     if os.layout_full != 0 || os.split_mode == 3 {
         p0.x + 12
     } else {
+        // 30px handle centred in the 12px gap between the two windows
         let div_c: u32 = p0.x + p0.w + 6
-        if div_c >= 23 { div_c - 23 } else { 12 }
+        if div_c >= 15 { div_c - 15 } else { 12 }
     }
 }
 
@@ -763,189 +968,305 @@ fn split_toggle_y(w: u32, h: u32, os: OsState) -> u32 {
     if p0.y + p0.h >= 24 { p0.y + p0.h - 24 } else { p0.y + 4 }
 }
 
-fn draw_split_toggle(w: u32, h: u32, os: OsState, th: Theme) needs { Hal } {
-    if os.ws == 4 || !win_is_open(os, os.ws, 0) || !win_is_open(os, os.ws, 1) { return }
+fn split_toggle_rect(w: u32, h: u32, os: OsState) -> Rect {
+    if os.ws == 4 || !win_is_open(os, os.ws, 0) || !win_is_open(os, os.ws, 1) { return rect_new(0, 0, 0, 0) }
     let tx: u32 = split_toggle_x(w, h, os)
     let ty: u32 = split_toggle_y(w, h, os)
-    if tx + 46 > w || ty + 22 > h { return }
-    Hal.fill_rounded_rect(tx, ty, 46, 22, 6, th.win_title)
-    Hal.draw_rounded_border(tx, ty, 46, 22, 6, th.accent)
-    draw_text_trans(tx + 3, ty + 3, "[<|>]", th.accent_hi, 1)
+    if tx + 30 > w || ty + 22 > h { return rect_new(0, 0, 0, 0) }
+    rect_new(tx, ty, 30, 22)
+}
+
+fn draw_split_toggle(w: u32, h: u32, os: OsState, th: Theme) needs { Hal } {
+    let r: Rect = split_toggle_rect(w, h, os)
+    if r.w == 0 { return }
+    Hal.fill_rounded_rect(r.x, r.y, r.w, r.h, 8, th.win_title)
+    Hal.draw_rounded_border(r.x, r.y, r.w, r.h, 8, th.border_dim)
+    Hal.fill_rect(r.x + 11, r.y + 6, 2, 10, th.text_dim)
+    Hal.fill_rect(r.x + 17, r.y + 6, 2, 10, th.text_dim)
 }
 
 fn hit_split_toggle(w: u32, h: u32, os: OsState, mx: u32, my: u32) -> bool {
-    if os.ws == 4 || !win_is_open(os, os.ws, 0) || !win_is_open(os, os.ws, 1) { return false }
-    let tx: u32 = split_toggle_x(w, h, os)
-    let ty: u32 = split_toggle_y(w, h, os)
-    mx >= tx && mx <= tx + 46 && my >= ty && my <= ty + 22
+    rect_hit(split_toggle_rect(w, h, os), mx, my)
 }
 
-// ---- Floating Bottom App Dock (open/close/focus any window) ----
+// ---- Floating Iconographic Bottom Dock (open/close/focus any window) ----
+// 872x42 at h-50; 9 items 92x28 (step 96). Shared by draw_dock and dock_item_at.
+
+fn dock_rect(w: u32, h: u32) -> Rect {
+    let dw: u32 = 872
+    let dh: u32 = 42
+    if w < dw + 16 || h < 120 { return rect_new(0, 0, 0, 0) }
+    rect_new((w - dw) / 2, h - 50, dw, dh)
+}
+
+fn dock_item_rect(w: u32, h: u32, i: u32) -> Rect {
+    let d: Rect = dock_rect(w, h)
+    if d.w == 0 || i >= 9 { return rect_new(0, 0, 0, 0) }
+    rect_new(d.x + 6 + i * 96, d.y + 5, 92, 28)
+}
+
+fn dock_label(i: u32) -> str {
+    if i == 0 { "Term" } else if i == 1 { "Monitor" } else if i == 2 { "Files" }
+    else if i == 3 { "Editor" } else if i == 4 { "Devices" } else if i == 5 { "Memory" }
+    else if i == 6 { "Calc" } else if i == 7 { "Clock" } else { "Web" }
+}
 
 fn draw_dock(w: u32, h: u32, os: OsState, th: Theme) needs { Hal } {
-    let dw: u32 = 602
-    let dh: u32 = 38
-    if w < dw + 16 || h < 120 { return }
-    let dx: u32 = (w - dw) / 2
-    let dy: u32 = h - 46
-    Hal.blend_rounded_rect(dx, dy, dw, dh, 11, th.bar_bg, 228)
-    Hal.draw_rounded_border(dx, dy, dw, dh, 11, th.border_dim)
-    for i_u64 in 0..9 {
-        let i: u32 = i_u64.to_u32()
-        let aw: u32 = if i == 8 { 4 } else { i / 2 }
-        let asd: u32 = if i == 8 { 0 } else { i % 2 }
+    let d: Rect = dock_rect(w, h)
+    if d.w == 0 { return }
+    Hal.draw_shadow(d.x, d.y, d.w, d.h, 14)
+    Hal.blend_rounded_rect(d.x, d.y, d.w, d.h, 14, th.bar_bg, 232)
+    top_highlight(d.x, d.y + 1, d.w, 14, th)
+    Hal.draw_rounded_border(d.x, d.y, d.w, d.h, 14, th.border_dim)
+    for i in 0..9 {
+        let ii: u32 = i.to_u32()
+        let r: Rect = dock_item_rect(w, h, ii)
+        let aw: u32 = if ii == 8 { 4 } else { ii / 2 }
+        let asd: u32 = if ii == 8 { 0 } else { ii % 2 }
         let open: bool = win_is_open(os, aw, asd)
         let active: bool = open && os.ws == aw && (aw == 4 || os.focus == asd || !win_is_open(os, aw, if asd == 0 { 1 } else { 0 }))
-        let px: u32 = dx + 7 + i * 66
-        Hal.fill_rounded_rect(px, dy + 5, 60, 24, 6, if active { th.accent } else if open { th.card_bg } else { th.bg_void })
-        let lbl: str = if i == 0 { "Term" } else if i == 1 { "Sys" } else if i == 2 { "Files" }
-            else if i == 3 { "Edit" } else if i == 4 { "PCI" } else if i == 5 { "Mem" }
-            else if i == 6 { "Calc" } else if i == 7 { "Clock" } else { "Web" }
-        let lw: u32 = lbl.len().to_u32() * 8
-        let lx: u32 = if 60 > lw { px + (60 - lw) / 2 } else { px + 4 }
-        draw_text_trans(lx, dy + 9, lbl, if active { 0xFFFFFF } else if open { th.text_main } else { th.text_dim }, 1)
+        let hov: bool = (os.hover_dock == ii + 1)
+        if active {
+            Hal.fill_rounded_rect(r.x, r.y, r.w, r.h, 8, th.accent)
+            Hal.blend_rounded_rect(r.x, r.y, r.w, 14, 6, 0xFFFFFF, 22)
+        } else if open || hov {
+            Hal.fill_rounded_rect(r.x, r.y, r.w, r.h, 8, if hov { th.pill_act } else { th.card_bg })
+        }
+        let fg: u32 = if active { 0xFFFFFF } else if open || hov { th.text_main } else { th.text_dim }
+        draw_app_icon(ii, r.x + 10, r.y + 6, 1, fg)
+        draw_text_trans(r.x + 32, r.y + 6, dock_label(ii), fg, 1)
         if open {
-            Hal.fill_rounded_rect(px + 22, dy + 32, 16, 3, 1, if active { th.accent_hi } else { th.ok_col })
+            Hal.fill_rounded_rect(r.x + 44, d.y + 36, 4, 4, 1, if active { th.accent_hi } else { th.text_dim })
         }
     }
 }
 
 fn dock_item_at(w: u32, h: u32, mx: u32, my: u32) -> u32 {
-    let dw: u32 = 602
-    if w < dw + 16 || h < 120 { return 99 }
-    let dx: u32 = (w - dw) / 2
-    let dy: u32 = h - 46
-    if my < dy || my > dy + 38 || mx < dx + 7 || mx >= dx + 7 + 9 * 66 { return 99 }
-    let rel: u32 = mx - (dx + 7)
-    if rel % 66 > 60 { return 99 }
-    rel / 66
+    for i in 0..9 {
+        let ii: u32 = i.to_u32()
+        if rect_hit(dock_item_rect(w, h, ii), mx, my) { return ii }
+    }
+    99
 }
 
 // ---- Floating Top Bar ----
+// Container bx=12 by=8 bw=w-24 bh=40; rx = bx+bw-8. Every clickable item has ONE rect
+// (bar_item_rect) shared by draw_waybar, waybar_hover_at and the click dispatcher.
+// ids: 6 mark, 16 Apps, 1..5 workspaces, 17 clock, 14 Wi-Fi, 13 volume, 15 battery,
+//      7 keymap, 12 power, 9 theme (wide), 8 tile (wide)
+
+fn bar_w(w: u32) -> u32 { if w > 24 { w - 24 } else { 300 } }
+fn bar_rx(w: u32) -> u32 { 12 + bar_w(w) - 8 }
+fn bar_show_right(w: u32) -> bool { bar_w(w) > 680 }
+fn bar_wide(w: u32) -> bool { bar_w(w) > 1130 }
+
+fn bar_item_rect(w: u32, id: u32) -> Rect {
+    let bx: u32 = 12
+    let by: u32 = 8
+    let rx: u32 = bar_rx(w)
+    if id == 6 { return rect_new(bx + 8, by + 7, 26, 26) }
+    if id == 16 { return rect_new(bx + 40, by + 7, 66, 26) }
+    if id >= 1 && id <= 5 { return rect_new(bx + 118 + (id - 1) * 38, by + 10, 34, 20) }
+    if id == 17 {
+        let half: u32 = w / 2
+        if half < 90 { return rect_new(0, 0, 0, 0) }
+        let clk_x: u32 = half - 90
+        let right_start: u32 = if !bar_show_right(w) { bx + bar_w(w) } else if bar_wide(w) { rx - 342 } else { rx - 262 }
+        if clk_x > bx + 390 && clk_x + 192 <= right_start { return rect_new(clk_x, by + 7, 180, 26) }
+        return rect_new(0, 0, 0, 0)
+    }
+    if !bar_show_right(w) { return rect_new(0, 0, 0, 0) }
+    if id == 14 { return rect_new(rx - 258, by + 9, 34, 22) }
+    if id == 13 { return rect_new(rx - 218, by + 9, 66, 22) }
+    if id == 15 { return rect_new(rx - 146, by + 9, 74, 22) }
+    if id == 7 { return rect_new(rx - 66, by + 9, 32, 22) }
+    if id == 12 { return rect_new(rx - 26, by + 7, 26, 26) }
+    if bar_wide(w) {
+        if id == 9 { return rect_new(rx - 342, by + 7, 34, 26) }
+        if id == 8 { return rect_new(rx - 302, by + 7, 34, 26) }
+    }
+    rect_new(0, 0, 0, 0)
+}
 
 fn waybar_hover_at(w: u32, mx: u32, my: u32) -> u32 {
     if my < 8 || my > 48 { return 0 }
-    let bx: u32 = 12
-    let bw: u32 = if w > 24 { w - 24 } else { 300 }
-    if mx >= bx + 6 && mx <= bx + 38 { return 6 }
-    if mx >= bx + 42 && mx < bx + 42 + 5 * 68 {
-        let wi: u32 = (mx - (bx + 42)) / 68
-        if wi < 5 { return wi + 1 }
+    if rect_hit(bar_item_rect(w, 6), mx, my) { return 6 }
+    if rect_hit(bar_item_rect(w, 16), mx, my) { return 16 }
+    for i in 1..6 {
+        let id: u32 = i.to_u32()
+        if rect_hit(bar_item_rect(w, id), mx, my) { return id }
     }
-    if bw > 740 {
-        let rx: u32 = bx + bw - 8
-        if mx >= rx - 30 && mx <= rx { return 12 }
-        if mx >= rx - 76 && mx <= rx - 34 { return 10 }
-        if mx >= rx - 158 && mx <= rx - 80 { return 9 }
-        if mx >= rx - 208 && mx <= rx - 162 { return 8 }
-        if mx >= rx - 242 && mx <= rx - 212 { return 7 }
-        if mx >= rx - 318 && mx <= rx - 246 { return 13 }
-        if mx >= rx - 366 && mx <= rx - 322 { return 14 }
-    }
+    if rect_hit(bar_item_rect(w, 17), mx, my) { return 17 }
+    if rect_hit(bar_item_rect(w, 14), mx, my) { return 14 }
+    if rect_hit(bar_item_rect(w, 13), mx, my) { return 13 }
+    if rect_hit(bar_item_rect(w, 15), mx, my) { return 15 }
+    if rect_hit(bar_item_rect(w, 7), mx, my) { return 7 }
+    if rect_hit(bar_item_rect(w, 12), mx, my) { return 12 }
+    if rect_hit(bar_item_rect(w, 9), mx, my) { return 9 }
+    if rect_hit(bar_item_rect(w, 8), mx, my) { return 8 }
     0
+}
+
+fn ws_short_name(ws: u32) -> str {
+    if ws == 0 { "Dev" } else if ws == 1 { "Files" } else if ws == 2 { "Hardware" } else if ws == 3 { "Tools" } else { "Web" }
+}
+
+fn ws_has_windows(os: OsState, ws: u32) -> bool {
+    if ws >= 4 { return win_is_open(os, 4, 0) }
+    win_is_open(os, ws, 0) || win_is_open(os, ws, 1)
+}
+
+// Wallpaper restore for the top bar strip (applies the light-theme frost tint identically)
+const LIGHT_TINT: u32   = 0xE4E7ED
+const LIGHT_TINT_A: u32 = 214
+
+fn restore_bar_bg(w: u32, th: Theme) needs { Hal } {
+    Hal.restore_wallpaper_rect(0, 0, w, 54)
+    if th.id == 3 { Hal.blend_rect(0, 0, w, 54, LIGHT_TINT, LIGHT_TINT_A) }
 }
 
 fn draw_waybar(w: u32, os: OsState, th: Theme) needs { Hal } {
     let bx: u32 = 12
     let by: u32 = 8
-    let bw: u32 = if w > 24 { w - 24 } else { 300 }
-    let bh: u32 = 40
+    let bw: u32 = bar_w(w)
+    let rx: u32 = bar_rx(w)
 
-    Hal.blend_rounded_rect(bx, by, bw, bh, 12, th.bar_bg, 224)
-    Hal.blend_rect(bx + 12, by, bw - 24, 1, 0xFFFFFF, 34)
+    Hal.blend_rounded_rect(bx, by + 2, bw, 40, 12, 0x000000, if th.id == 3 { 18 } else { 70 })
+    Hal.blend_rounded_rect(bx, by, bw, 40, 12, th.bar_bg, 232)
+    Hal.draw_rounded_border(bx, by, bw, 40, 12, th.border_dim)
+    top_highlight(bx, by + 1, bw, 12, th)
 
-    draw_blood_badge(bx + 8, by + 7, 26, 7, 1, if os.hover_bar == 6 { th.accent_hi } else { th.accent })
+    // BloodOS mark (opens Apps)
+    let mk: Rect = bar_item_rect(w, 6)
+    draw_blood_mark(mk.x, mk.y, if os.hover_bar == 6 { th.accent_hi } else { th.accent }, 0xFFFFFF, th)
 
-    let wx: u32 = bx + 42
-    for i_u64 in 0..5 {
-        let i: u32 = i_u64.to_u32()
-        let px: u32 = wx + i * 68
-        let is_act: bool = (i == os.ws)
-        let is_hov: bool = (os.hover_bar == i + 1)
-        Hal.fill_rounded_rect(px, by + 7, 64, 26, 7, if is_act { th.accent } else if is_hov { th.pill_act } else { th.card_bg })
-        if is_hov && !is_act { Hal.draw_rect(px, by + 7, 64, 26, th.accent) }
-        let lbl: str = if i == 0 { "1 DEV" } else if i == 1 { "2 FILE" } else if i == 2 { "3 HW" } else if i == 3 { "4 TOOL" } else { "5 WEB" }
-        draw_text_trans(px + 8, by + 12, lbl, if is_act || is_hov { 0xFFFFFF } else { th.text_dim }, 1)
+    // "Apps" pill with 3x3 dot grid
+    let ap: Rect = bar_item_rect(w, 16)
+    let ap_on: bool = os.launcher_open != 0
+    Hal.fill_rounded_rect(ap.x, ap.y, ap.w, ap.h, 8, if ap_on { th.accent } else if os.hover_bar == 16 { th.pill_act } else { th.card_bg })
+    let dot_c: u32 = if ap_on { 0xFFFFFF } else { th.text_dim }
+    for gi in 0..3 {
+        for gj in 0..3 {
+            let ix: u32 = gi.to_u32()
+            let jy: u32 = gj.to_u32()
+            Hal.fill_rect(ap.x + 10 + ix * 4, by + 15 + jy * 4, 2, 2, dot_c)
+        }
+    }
+    draw_text_trans(ap.x + 26, by + 12, "Apps", if ap_on { 0xFFFFFF } else { th.text_main }, 1)
+
+    // Workspace switcher: container + 5 digit slots
+    Hal.fill_rounded_rect(bx + 114, by + 7, 194, 26, 9, th.card_bg)
+    for i in 0..5 {
+        let wi: u32 = i.to_u32()
+        let s: Rect = bar_item_rect(w, wi + 1)
+        let is_act: bool = (wi == os.ws)
+        let is_hov: bool = (os.hover_bar == wi + 1)
+        if is_act { Hal.fill_rounded_rect(s.x, s.y, s.w, s.h, 6, th.accent) }
+        else if is_hov { Hal.fill_rounded_rect(s.x, s.y, s.w, s.h, 6, th.pill_act) }
+        let dc: u32 = if is_act { 0xFFFFFF } else if is_hov || ws_has_windows(os, wi) { th.text_main } else { th.text_dim }
+        Hal.draw_char_trans(s.x + 13, by + 12, 49 + wi, dc, 1)
+    }
+    draw_text_trans(bx + 318, by + 12, ws_short_name(os.ws), th.text_dim, 1)
+
+    // Centre clock pill: "HH:MM  31 Dec 2026"
+    let ck: Rect = bar_item_rect(w, 17)
+    if ck.w > 0 {
+        if os.hover_bar == 17 { Hal.fill_rounded_rect(ck.x, ck.y, ck.w, ck.h, 8, th.pill_act) }
+        else { Hal.blend_rounded_rect(ck.x, ck.y, ck.w, ck.h, 8, th.card_bg, 200) }
+        let x: u32 = ck.x + 20
+        x = draw_2digit_trans(x, by + 12, local_hour(), th.text_main, 1)
+        Hal.draw_char_trans(x, by + 12, 58, th.accent_hi, 1)
+        x = draw_2digit_trans(x + 8, by + 12, Hal.rtc_min(), th.text_main, 1)
+        x = draw_2digit_trans(x + 12, by + 12, Hal.rtc_day(), th.text_dim, 1)
+        draw_text_trans(x + 8, by + 12, month_abbr(Hal.rtc_month()), th.text_dim, 1)
+        let _ = draw_u64_trans(x + 40, by + 12, Hal.rtc_year().to_u64(), th.text_dim, 1)
     }
 
-    let cx: u32 = w / 2
-    let clk_x: u32 = if cx > 98 { cx - 98 } else { 400 }
-    if bw > 740 {
-        let rx: u32 = bx + bw - 8
-        let clk_right_lim: u32 = if bw > 1130 { rx - 446 } else { rx - 370 }
-        if clk_x > wx + 344 && clk_x + 196 < clk_right_lim {
-            Hal.blend_rounded_rect(clk_x, by + 7, 196, 26, 7, th.card_bg, 190)
-            let x: u32 = clk_x + 14
-            x = draw_2digit_trans(x, by + 12, local_hour(), th.text_main, 1)
-            Hal.draw_char_trans(x, by + 12, 58, th.accent_hi, 1)
-            x += 8
-            x = draw_2digit_trans(x, by + 12, Hal.rtc_min(), th.text_main, 1)
-            Hal.draw_char_trans(x, by + 12, 58, th.accent_hi, 1)
-            x += 8
-            x = draw_2digit_trans(x, by + 12, Hal.rtc_sec(), th.text_dim, 1)
-            x += 12
-            x = draw_u64_trans(x, by + 12, Hal.rtc_year().to_u64(), th.text_dim, 1)
-            Hal.draw_char_trans(x, by + 12, 45, th.text_dim, 1)
-            x += 8
-            x = draw_2digit_trans(x, by + 12, Hal.rtc_month(), th.text_dim, 1)
-            Hal.draw_char_trans(x, by + 12, 45, th.text_dim, 1)
-            x += 8
-            let _ = draw_2digit_trans(x, by + 12, Hal.rtc_day(), th.text_dim, 1)
-        }
+    if !bar_show_right(w) { return }
 
-        // Right controls (366px total, fits 1024x768 & 1366x768 cleanly):
-        // [WiFi] [VOL 70%/MUTE] [DE/US] [Tile] [Theme] [Lock] [P]
-        Hal.fill_rounded_rect(rx - 30, by + 7, 30, 26, 7, if os.hover_bar == 12 || os.power_open != 0 { th.accent } else { th.pill_act })
-        draw_text_trans(rx - 19, by + 12, "P", if os.hover_bar == 12 || os.power_open != 0 { 0xFFFFFF } else { th.accent_hi }, 1)
-
-        Hal.fill_rounded_rect(rx - 76, by + 7, 42, 26, 7, if os.hover_bar == 10 { th.pill_act } else { th.card_bg })
-        if os.hover_bar == 10 { Hal.draw_rect(rx - 76, by + 7, 42, 26, th.accent) }
-        draw_text_trans(rx - 71, by + 12, "Lock", th.text_main, 1)
-
-        Hal.fill_rounded_rect(rx - 158, by + 7, 78, 26, 7, if os.hover_bar == 9 { th.pill_act } else { th.card_bg })
-        if os.hover_bar == 9 { Hal.draw_rect(rx - 158, by + 7, 78, 26, th.accent) }
-        draw_text_trans(rx - 155, by + 12, theme_name(os.theme_id), th.accent_hi, 1)
-
-        Hal.fill_rounded_rect(rx - 208, by + 7, 46, 26, 7, if os.hover_bar == 8 { th.pill_act } else { th.card_bg })
-        if os.hover_bar == 8 { Hal.draw_rect(rx - 208, by + 7, 46, 26, th.accent) }
-        draw_text_trans(rx - 205, by + 12, if os.layout_full != 0 { "Full" } else { split_mode_name(os.split_mode) }, th.text_main, 1)
-
-        Hal.fill_rounded_rect(rx - 242, by + 7, 30, 26, 7, if os.hover_bar == 7 { th.accent } else { th.pill_act })
-        draw_text_trans(rx - 235, by + 12, if Hal.get_keymap() != 0 { "DE" } else { "US" }, if os.hover_bar == 7 { 0xFFFFFF } else { th.ok_col }, 1)
-
-        // Volume pill: [VOL 70%] or [MUTE]
-        let vol: u32 = Hal.get_volume()
-        let v_clamped: u32 = if vol > 100 { 100 } else { vol }
-        Hal.fill_rounded_rect(rx - 318, by + 7, 72, 26, 7, if os.hover_bar == 13 { th.pill_act } else { th.card_bg })
-        if os.hover_bar == 13 { Hal.draw_rect(rx - 318, by + 7, 72, 26, th.accent) }
-        if v_clamped == 0 {
-            draw_text_trans(rx - 298, by + 12, "MUTE", th.warn_col, 1)
+    // Wide-only: theme swatch + tile glyph
+    if bar_wide(w) {
+        let ts: Rect = bar_item_rect(w, 9)
+        if os.hover_bar == 9 { Hal.fill_rounded_rect(ts.x, ts.y, ts.w, ts.h, 8, th.pill_act) }
+        Hal.draw_rounded_border(ts.x + 8, by + 11, 18, 18, 8, th.border_dim)
+        Hal.fill_rounded_rect(ts.x + 10, by + 13, 14, 14, 6, th.accent)
+        let tl: Rect = bar_item_rect(w, 8)
+        if os.hover_bar == 8 { Hal.fill_rounded_rect(tl.x, tl.y, tl.w, tl.h, 8, th.pill_act) }
+        let gc: u32 = if os.hover_bar == 8 { th.text_main } else { th.text_dim }
+        if os.layout_full != 0 || os.split_mode == 3 {
+            Hal.draw_rect(tl.x + 9, by + 14, 16, 12, gc)
+            Hal.fill_rect(tl.x + 11, by + 16, 12, 8, gc)
         } else {
-            draw_text_trans(rx - 314, by + 12, "VOL ", th.text_dim, 1)
-            let vp: u32 = draw_u64_trans(rx - 282, by + 12, v_clamped.to_u64(), th.ok_col, 1)
-            draw_text_trans(vp, by + 12, "%", th.text_dim, 1)
-        }
-
-        // WiFi pill (always clickable to open Wi-Fi Switcher modal)
-        let w_up: bool = (Hal.net_is_wifi() != 0 && Hal.net_link_up() != 0)
-        Hal.fill_rounded_rect(rx - 366, by + 7, 44, 26, 7, if os.hover_bar == 14 || os.wifi_open != 0 { th.pill_act } else { th.card_bg })
-        if os.hover_bar == 14 || os.wifi_open != 0 { Hal.draw_rect(rx - 366, by + 7, 44, 26, th.accent) }
-        draw_text_trans(rx - 360, by + 12, "WiFi", if w_up { th.ok_col } else if Hal.net_is_wifi() != 0 { th.warn_col } else { th.text_dim }, 1)
-
-        // Wide-screen battery pill (1366x768+): [BAT xx%]
-        if bw > 1130 {
-            let bat: u32 = Hal.battery_pct()
-            if bat <= 100 {
-                let chg: bool = (Hal.battery_charging() != 0)
-                let bx_b: u32 = rx - 442
-                Hal.fill_rounded_rect(bx_b, by + 7, 72, 26, 7, th.card_bg)
-                let bcol: u32 = if chg { th.ok_col } else if bat <= 20 { th.accent_hi } else { th.text_main }
-                draw_text_trans(bx_b + 6, by + 12, if chg { "CHG" } else { "BAT" }, th.text_dim, 1)
-                let bp: u32 = draw_u64_trans(bx_b + 34, by + 12, bat.to_u64(), bcol, 1)
-                draw_text_trans(bp, by + 12, "%", th.text_dim, 1)
-            }
+            Hal.draw_rect(tl.x + 9, by + 14, 7, 12, gc)
+            Hal.draw_rect(tl.x + 18, by + 14, 7, 12, gc)
+            if os.focus == 0 { Hal.fill_rect(tl.x + 11, by + 16, 3, 8, gc) } else { Hal.fill_rect(tl.x + 20, by + 16, 3, 8, gc) }
         }
     }
+
+    // Status capsule: Wi-Fi | Volume | Battery | Layout
+    Hal.fill_rounded_rect(rx - 262, by + 7, 232, 26, 8, th.card_bg)
+    let r_wf: Rect = bar_item_rect(w, 14)
+    let r_vo: Rect = bar_item_rect(w, 13)
+    let r_bt: Rect = bar_item_rect(w, 15)
+    let r_km: Rect = bar_item_rect(w, 7)
+    if os.hover_bar == 14 || os.wifi_open != 0 { Hal.fill_rounded_rect(r_wf.x, r_wf.y, r_wf.w, r_wf.h, 6, th.pill_act) }
+    if os.hover_bar == 13 { Hal.fill_rounded_rect(r_vo.x, r_vo.y, r_vo.w, r_vo.h, 6, th.pill_act) }
+    if os.hover_bar == 15 { Hal.fill_rounded_rect(r_bt.x, r_bt.y, r_bt.w, r_bt.h, 6, th.pill_act) }
+    if os.hover_bar == 7 { Hal.fill_rounded_rect(r_km.x, r_km.y, r_km.w, r_km.h, 6, th.pill_act) }
+    Hal.fill_rect(rx - 221, by + 13, 1, 14, th.border_dim)
+    Hal.fill_rect(rx - 149, by + 13, 1, 14, th.border_dim)
+    Hal.fill_rect(rx - 69, by + 13, 1, 14, th.border_dim)
+
+    // Wi-Fi signal glyph (or "LAN")
+    let is_wifi: bool = Hal.net_is_wifi() != 0
+    let up: bool = Hal.net_link_up() != 0
+    if !is_wifi && up {
+        draw_text_trans(r_wf.x + 5, by + 12, "LAN", th.text_main, 1)
+    } else {
+        draw_signal_bars(r_wf.x + 8, by + 26, if is_wifi { wifi_bars_level() } else { 0 }, 1, th.text_main, th.border_dim)
+    }
+
+    // Speaker glyph + volume %
+    let vol: u32 = Hal.get_volume()
+    let v_clamped: u32 = if vol > 100 { 100 } else { vol }
+    let spk: u32 = if v_clamped == 0 { th.text_dim } else { th.text_main }
+    Hal.fill_rect(r_vo.x + 8, by + 17, 3, 6, spk)
+    Hal.fill_rect(r_vo.x + 11, by + 15, 2, 10, spk)
+    Hal.fill_rect(r_vo.x + 13, by + 13, 2, 14, spk)
+    if v_clamped == 0 {
+        draw_text_trans(r_vo.x + 26, by + 12, "Mute", th.warn_col, 1)
+    } else {
+        Hal.fill_rect(r_vo.x + 17, by + 17, 1, 6, spk)
+        if v_clamped > 50 { Hal.fill_rect(r_vo.x + 19, by + 15, 1, 10, spk) }
+        let vp: u32 = draw_u64_trans(r_vo.x + 26, by + 12, v_clamped.to_u64(), th.text_main, 1)
+        draw_text_trans(vp, by + 12, "%", th.text_dim, 1)
+    }
+
+    // Mini battery glyph + %
+    let bat: u32 = Hal.battery_pct()
+    Hal.draw_rect(r_bt.x + 8, by + 15, 18, 10, th.text_dim)
+    Hal.fill_rect(r_bt.x + 26, by + 18, 2, 4, th.text_dim)
+    if bat <= 100 {
+        let chg: bool = (Hal.battery_charging() != 0)
+        let fw_raw: u32 = (14 * bat) / 100
+        let fw: u32 = if fw_raw < 1 { 1 } else { fw_raw }
+        let bcol: u32 = if chg { th.ok_col } else if bat <= 20 { th.accent_hi } else { th.text_main }
+        Hal.fill_rect(r_bt.x + 10, by + 17, fw, 6, bcol)
+        let bp: u32 = draw_u64_trans(r_bt.x + 34, by + 12, bat.to_u64(), th.text_main, 1)
+        draw_text_trans(bp, by + 12, "%", th.text_dim, 1)
+    } else {
+        draw_text_trans(r_bt.x + 34, by + 12, "AC", th.text_main, 1)
+    }
+
+    // Keyboard layout
+    draw_text_trans(r_km.x + 8, by + 12, if Hal.get_keymap() != 0 { "DE" } else { "US" }, th.text_main, 1)
+
+    // Power button
+    let pb: Rect = bar_item_rect(w, 12)
+    let p_on: bool = os.hover_bar == 12 || os.power_open != 0
+    let pbg: u32 = if p_on { th.accent } else { th.pill_act }
+    Hal.fill_rounded_rect(pb.x, pb.y, pb.w, pb.h, 8, pbg)
+    draw_power_glyph(pb.x + 7, by + 10, 1, if p_on { 0xFFFFFF } else { th.accent_hi }, pbg)
 }
 
 fn notif_push(mut os: OsState, msg: str) needs { Hal } {
@@ -991,69 +1312,121 @@ fn toast_text(id: u32) -> str {
     else { "" }
 }
 
+// Toast: 300x36 r10 at (w-318, h-98), directly above the dock. show_toast blits
+// toast_rect + shadow margin (+10, +14) so live toasts never clip.
+fn toast_rect(w: u32, h: u32) -> Rect {
+    if w < 340 || h < 120 { return rect_new(0, 0, 0, 0) }
+    rect_new(w - 318, h - 98, 300, 36)
+}
+
 fn draw_toast(w: u32, h: u32, os: OsState, th: Theme) needs { Hal } {
-    if os.toast_id == 0 || os.toast_ttl == 0 || w < 340 || h < 120 { return }
-    let tw: u32 = 288
-    let th_h: u32 = 34
-    let tx: u32 = w - tw - 18
-    let ty: u32 = if h > th_h + 62 { h - th_h - 62 } else { h - th_h - 20 }
-    Hal.draw_shadow(tx, ty, tw, th_h, 9)
-    Hal.fill_rounded_rect(tx, ty, tw, th_h, 9, th.win_title)
-    Hal.draw_rounded_border(tx, ty, tw, th_h, 9, th.accent)
+    let r: Rect = toast_rect(w, h)
+    if os.toast_id == 0 || os.toast_ttl == 0 || r.w == 0 { return }
+    Hal.draw_shadow(r.x, r.y, r.w, r.h, 10)
+    Hal.fill_rounded_rect(r.x, r.y, r.w, r.h, 10, th.win_title)
+    Hal.draw_rounded_border(r.x, r.y, r.w, r.h, 10, th.border_dim)
     let is_warn: bool = (os.toast_id == 2 || os.toast_id == 14 || os.toast_id == 16 || os.toast_id == 18 || os.toast_id == 33 || os.toast_id == 34 || os.toast_id == 39)
-    Hal.fill_rounded_rect(tx + 10, ty + 12, 8, 8, 4, if is_warn { th.warn_col } else { th.ok_col })
-    draw_text_trans(tx + 26, ty + 9, toast_text(os.toast_id), th.text_main, 1)
-}
-
-fn draw_pane_chrome_only(p: Pane, title: str, hint: str, focused: bool, th: Theme) needs { Hal } {
-    Hal.fill_rounded_rect(p.x, p.y, p.w, 36, 12, th.win_title)
-    Hal.fill_rect(p.x, p.y + 24, p.w, 12, th.win_title)
-    Hal.fill_rect(p.x + 2, p.y + 36, p.w - 4, 1, th.border_dim)
-    if focused { Hal.draw_rounded_border(p.x, p.y, p.w, p.h, 12, th.accent) }
-    else { Hal.draw_rounded_border(p.x, p.y, p.w, p.h, 12, th.border_dim) }
-    Hal.fill_rounded_rect(p.x + 14, p.y + 13, 10, 10, 5, if focused { th.accent_hi } else { th.border_dim })
-    draw_text_trans(p.x + 32, p.y + 10, title, if focused { th.text_main } else { th.text_dim }, 1)
-    if p.w >= 140 {
-        // Window controls: [+] Maximize/Restore and [X] Close
-        let mx_btn: u32 = p.x + p.w - 56
-        let cx_btn: u32 = p.x + p.w - 30
-        Hal.fill_rounded_rect(mx_btn, p.y + 7, 22, 22, 5, th.card_bg)
-        draw_text_trans(mx_btn + 7, p.y + 10, "+", th.text_main, 1)
-        Hal.fill_rounded_rect(cx_btn, p.y + 7, 22, 22, 5, if focused { th.accent } else { th.pill_act })
-        draw_text_trans(cx_btn + 7, p.y + 10, "x", 0xFFFFFF, 1)
+    Hal.fill_rounded_rect(r.x + 8, r.y + 10, 3, 16, 1, if is_warn { th.warn_col } else { th.ok_col })
+    let msg: str = toast_text(os.toast_id)
+    let max_c: u64 = 34
+    let n: u64 = if msg.len() > max_c { max_c } else { msg.len() }
+    for i in 0..n {
+        Hal.draw_char_trans(r.x + 20 + i.to_u32() * 8, r.y + 10, msg.byte(i).to_u32(), th.text_main, 1)
     }
-    let hw: u32 = hint.len().to_u32() * 8
-    if p.w > hw + 224 { draw_text_trans(p.x + p.w - hw - 66, p.y + 10, hint, th.text_dim, 1) }
 }
 
-fn draw_pane_frame(p: Pane, title: str, hint: str, focused: bool, th: Theme) needs { Hal } {
+// ---- Window Chrome (38px header, drawn [+]/[x] controls) ----
+// ctl: 0 = close only, 1 = maximize + close, 2 = restore + close
+
+fn chrome_ctl(os: OsState, side: u32) -> u32 {
+    if os.ws >= 4 { return 0 }
+    let other: u32 = if side == 0 { 1 } else { 0 }
+    if !win_is_open(os, os.ws, other) { return 0 }
+    if os.layout_full != 0 || os.split_mode == 3 { 2 } else { 1 }
+}
+
+fn win_close_rect(p: Pane) -> Rect {
+    if p.w < 140 { return rect_new(0, 0, 0, 0) }
+    rect_new(p.x + p.w - 32, p.y + 8, 22, 22)
+}
+
+fn win_max_rect(p: Pane, ctl: u32) -> Rect {
+    if p.w < 140 || ctl == 0 { return rect_new(0, 0, 0, 0) }
+    rect_new(p.x + p.w - 60, p.y + 8, 22, 22)
+}
+
+fn draw_pane_chrome_only(p: Pane, title: str, sub: str, focused: bool, ctl: u32, th: Theme) needs { Hal } {
+    Hal.fill_rounded_rect(p.x, p.y, p.w, 38, 12, th.win_title)
+    Hal.fill_rect(p.x, p.y + 26, p.w, 12, th.win_title)
+    top_highlight(p.x, p.y + 1, p.w, 12, th)
+    if p.w > 4 { Hal.fill_rect(p.x + 2, p.y + 38, p.w - 4, 1, th.border_dim) }
+    if focused {
+        if p.x >= 1 && p.y >= 1 { Hal.draw_rounded_border(p.x - 1, p.y - 1, p.w + 2, p.h + 2, 13, th.accent_dim) }
+        Hal.draw_rounded_border(p.x, p.y, p.w, p.h, 12, th.accent)
+    } else {
+        Hal.draw_rounded_border(p.x, p.y, p.w, p.h, 12, th.border_dim)
+    }
+    Hal.fill_rounded_rect(p.x + 14, p.y + 15, 8, 8, 3, if focused { th.accent_hi } else { th.border_dim })
+    draw_text_trans(p.x + 30, p.y + 11, title, if focused { th.text_main } else { th.text_dim }, 1)
+    let tw: u32 = text_px(title, 1)
+    let sw: u32 = text_px(sub, 1)
+    if sw > 0 && p.w > tw + sw + 150 {
+        draw_text_trans(p.x + 30 + tw + 16, p.y + 11, sub, th.text_dim, 1)
+    }
+
+    let mr: Rect = win_max_rect(p, ctl)
+    if mr.w > 0 {
+        let b: u32 = mr.x
+        Hal.fill_rounded_rect(b, mr.y, 22, 22, 6, th.card_bg)
+        if ctl == 2 {
+            Hal.draw_rect(b + 8, p.y + 13, 8, 8, th.text_main)
+            Hal.fill_rect(b + 5, p.y + 16, 8, 8, th.card_bg)
+            Hal.draw_rect(b + 5, p.y + 16, 8, 8, th.text_main)
+        } else {
+            Hal.fill_rect(b + 6, p.y + 18, 10, 2, th.text_main)
+            Hal.fill_rect(b + 10, p.y + 14, 2, 10, th.text_main)
+        }
+    }
+    let cr: Rect = win_close_rect(p)
+    if cr.w > 0 {
+        Hal.fill_rounded_rect(cr.x, cr.y, 22, 22, 6, if focused { th.accent } else { th.card_bg })
+        draw_x_glyph(cr.x + 7, p.y + 15, 1, if focused { 0xFFFFFF } else { th.text_dim })
+    }
+}
+
+fn draw_pane_frame(p: Pane, title: str, sub: str, focused: bool, ctl: u32, th: Theme) needs { Hal } {
     Hal.draw_shadow(p.x, p.y, p.w, p.h, 12)
     Hal.fill_rounded_rect(p.x, p.y, p.w, p.h, 12, th.win_bg)
-    draw_pane_chrome_only(p, title, hint, focused, th)
+    draw_pane_chrome_only(p, title, sub, focused, ctl, th)
 }
 
-fn redraw_focus_borders(os: OsState, w: u32, h: u32) needs { Hal } {
-    if os.layout_full != 0 || os.split_mode == 3 || os.ws == 4 { return }
-    if !win_is_open(os, os.ws, 0) || !win_is_open(os, os.ws, 1) { return }
-    let th: Theme = get_theme(os.theme_id)
-    let p0: Pane = get_pane_win(w, h, os, 0)
-    let p1: Pane = get_pane_win(w, h, os, 1)
-    if os.ws == 0 {
-        draw_pane_chrome_only(p0, "Terminal", "PgUp/PgDn Scroll | F8 Menu", os.focus == 0, th)
-        draw_pane_chrome_only(p1, "System Monitor", "Live Telemetry", os.focus == 1, th)
-    } else if os.ws == 1 {
-        draw_pane_chrome_only(p0, "File Manager", "BloodFS v2", os.focus == 0, th)
-        draw_pane_chrome_only(p1, "Code Editor v2", "Ctrl+Z/Y | Ctrl+F | Run", os.focus == 1, th)
-    } else if os.ws == 2 {
-        draw_pane_chrome_only(p0, "PCI Hardware", "Vendor/Device DB", os.focus == 0, th)
-        draw_pane_chrome_only(p1, "Memory Map", "Limine E820", os.focus == 1, th)
-    } else {
-        draw_pane_chrome_only(p0, "Calculator", "Click or type", os.focus == 0, th)
-        draw_pane_chrome_only(p1, "Clock, Pomodoro & Tasks", "RTC | 25m Pomo | tasks.txt", os.focus == 1, th)
+// Draw a BloodFS filename as the dim header subtitle after `title` (Text Editor)
+fn draw_chrome_filename(p: Pane, title: str, fid: u32, th: Theme) needs { Hal } {
+    if fid >= FS_MAX_FILES || fs_used(fid) == 0 { return }
+    let tw: u32 = text_px(title, 1)
+    let nl: u32 = fs_name_len(fid)
+    if p.w <= tw + nl * 8 + 150 { return }
+    let x0: u32 = p.x + 30 + tw + 16
+    for ci in 0..nl { Hal.draw_char_trans(x0 + ci * 8, p.y + 11, fs_name_byte(fid, ci), th.text_dim, 1) }
+}
+
+// Draw the current BloodWeb URL host as the dim header subtitle
+fn draw_chrome_url_host(p: Pane, title: str, os: OsState, th: Theme) needs { Hal } {
+    let ul: u32 = if os.web_url_len > WEB_URL_MAX { WEB_URL_MAX } else { os.web_url_len }
+    let s: u32 = 0
+    let i: u32 = 0
+    while (i + 2 < ul && i < 12) {
+        if Hal.mem_read(WEB_URL_BUF + i) == 58 && Hal.mem_read(WEB_URL_BUF + i + 1) == 47 && Hal.mem_read(WEB_URL_BUF + i + 2) == 47 { s = i + 3; break }
+        i += 1
     }
-    draw_split_toggle(w, h, os, th)
-    draw_dock(w, h, os, th)
-    Hal.present()
+    let e: u32 = s
+    while (e < ul && Hal.mem_read(WEB_URL_BUF + e) != 47) { e += 1 }
+    let n_raw: u32 = if e > s { e - s } else { 0 }
+    let n: u32 = if n_raw > 32 { 32 } else { n_raw }
+    let tw: u32 = text_px(title, 1)
+    if n == 0 || p.w <= tw + n * 8 + 150 { return }
+    let x0: u32 = p.x + 30 + tw + 16
+    for ci in 0..n { Hal.draw_char_trans(x0 + ci * 8, p.y + 11, Hal.mem_read(WEB_URL_BUF + s + ci), th.text_dim, 1) }
 }
 
 // ---- Workspace 1 Left: 64-Line Scrolling Terminal with 8-Slot History ----
@@ -1104,7 +1477,7 @@ fn term_cur_slot(t: TermState) -> u32 {
 }
 
 fn term_render(t: TermState, p: Pane, th: Theme) needs { Hal } {
-    Hal.fill_rect(p.x + 3, p.y + 38, p.w - 6, p.h - 42, th.win_bg)
+    Hal.fill_rect(p.x + 3, p.y + 39, p.w - 6, p.h - 43, th.win_bg)
     let vis_max: u32 = t.max_rows
     let max_scroll: u32 = if t.buf_lines > vis_max { t.buf_lines - vis_max } else { 0 }
     let sc: u32 = if t.scroll > max_scroll { max_scroll } else { t.scroll }
@@ -1133,7 +1506,7 @@ fn term_render(t: TermState, p: Pane, th: Theme) needs { Hal } {
 }
 
 fn term_clear_body(mut t: TermState, p: Pane, th: Theme) needs { Hal } {
-    Hal.fill_rect(p.x + 3, p.y + 38, p.w - 6, p.h - 42, th.win_bg)
+    Hal.fill_rect(p.x + 3, p.y + 39, p.w - 6, p.h - 43, th.win_bg)
     t.col = 0; t.row = 0
     t.buf_head = 0; t.buf_lines = 1; t.scroll = 0
     term_clear_ring_line(0)
@@ -1215,10 +1588,8 @@ fn term_erase_cursor(t: TermState, p: Pane, th: Theme) needs { Hal } {
 }
 
 fn term_prompt(mut t: TermState, p: Pane, th: Theme) needs { Hal } {
-    term_print(mut t, p, "blood", th.accent_hi, th)
-    term_print(mut t, p, "@", th.text_dim, th)
-    term_print(mut t, p, "os", th.text_main, th)
-    term_print(mut t, p, " ~ ", th.accent, th)
+    term_print(mut t, p, "blood@os", th.accent_hi, th)
+    term_print(mut t, p, " ~ ", th.info_col, th)
     term_draw_cursor(t, p, th)
 }
 
@@ -1275,7 +1646,7 @@ fn pci_device_label(ven: u32, dev: u32, cls: u32, sub: u32) -> str {
 
 fn term_neofetch(mut t: TermState, p: Pane, w: u32, h: u32, os: OsState, th: Theme) needs { Hal } {
     term_print(mut t, p, " +-----+ ", th.accent, th)
-    term_println(mut t, p, "BloodOS v2.0.0 Bare-Metal", th.text_main, th)
+    term_println(mut t, p, "BloodOS v2.2.0 Bare-Metal", th.text_main, th)
     term_print(mut t, p, " | ### | ", th.accent, th)
     term_println(mut t, p, "-------------------------", th.accent_dim, th)
     term_print(mut t, p, " | # # | ", th.accent, th)
@@ -1310,8 +1681,8 @@ fn term_neofetch(mut t: TermState, p: Pane, w: u32, h: u32, os: OsState, th: The
     term_println(mut t, p, theme_name(os.theme_id), th.ok_col, th)
 }
 
-fn draw_term_pane(mut t: TermState, p: Pane, focused: bool, w: u32, h: u32, os: OsState, th: Theme) needs { Hal } {
-    draw_pane_frame(p, "Terminal", "PgUp/PgDn Scroll | F8 Menu", focused, th)
+fn draw_term_pane(mut t: TermState, p: Pane, focused: bool, ctl: u32, w: u32, h: u32, os: OsState, th: Theme) needs { Hal } {
+    draw_pane_frame(p, "Terminal", "blood@os", focused, ctl, th)
     t.max_cols = if p.cw > 18 { p.cw / 9 } else { 20 }
     t.max_rows = if p.ch > 20 { p.ch / 18 } else { 10 }
     if t.inited == 0 {
@@ -1331,168 +1702,238 @@ fn draw_term_pane(mut t: TermState, p: Pane, focused: bool, w: u32, h: u32, os: 
     }
 }
 
-// ---- Workspace 1 Right: System Monitor ----
+// ---- Workspace 1 Right: System Monitor (cards, progress bars, uniform sparkline) ----
+// Card 1 OVERVIEW (134px) | Card 2 PERFORMANCE (flex 150..240) | Card 3 MEMORY & STORAGE (170px)
 
-fn sys_spark_h(p: Pane) -> u32 {
-    if p.ch > 280 {
-        let c: u32 = p.ch - 156
-        if c > 164 { 164 } else { c }
-    } else { 118 }
+fn draw_card(x: u32, y: u32, w: u32, h: u32, title: str, th: Theme) needs { Hal } {
+    if w < 40 || h < 40 { return }
+    Hal.fill_rounded_rect(x, y, w, h, 10, th.card_bg)
+    Hal.draw_rounded_border(x, y, w, h, 10, th.border_dim)
+    draw_text_trans(x + 14, y + 12, title, th.text_dim, 1)
+    Hal.fill_rect(x + 14, y + 34, w - 28, 1, th.border_dim)
 }
 
-fn draw_sys_sparkline(p: Pane, os: OsState, th: Theme) needs { Hal } {
-    let cy: u32 = p.cy + 148
-    if p.ch < 268 { return }
-    let ch_c: u32 = sys_spark_h(p)
-    Hal.fill_rounded_rect(p.cx, cy, p.cw, ch_c, 10, th.card_bg)
-    Hal.draw_rect(p.cx, cy, p.cw, ch_c, th.border_dim)
+// 8px progress bar: bg_void track + coloured fill (min 8px, clamped to the track)
+fn draw_progress(x: u32, y: u32, w: u32, pct: u32, col: u32, th: Theme) needs { Hal } {
+    if w < 10 { return }
+    Hal.fill_rounded_rect(x, y, w, 8, 3, th.bg_void)
+    let p: u32 = if pct > 100 { 100 } else { pct }
+    let fw_raw: u32 = (w * p) / 100
+    let fw: u32 = if fw_raw < 8 { 8 } else { fw_raw }
+    Hal.fill_rounded_rect(x, y, fw, 8, 3, col)
+}
 
-    draw_text_trans(p.cx + 14, cy + 12, "LIVE CPU TELEMETRY", th.accent_hi, 1)
-    draw_text_trans(p.cx + 14, cy + 34, "Uptime:", th.text_dim, 1)
-    let ux: u32 = draw_u64_trans(p.cx + 78, cy + 34, os.uptime_sec.to_u64(), th.ok_col, 1)
+fn sys_perf_y(p: Pane) -> u32 { p.cy + 146 }
+
+fn sys_perf_h(p: Pane) -> u32 {
+    if p.ch < 146 + 150 { return 0 }
+    let avail: u32 = p.ch - 146
+    let rest: u32 = if avail > 170 + 12 + 150 { avail - 170 - 12 } else { 150 }
+    if rest > 240 { 240 } else if rest < 150 { 150 } else { rest }
+}
+
+fn sys_store_y(p: Pane) -> u32 { sys_perf_y(p) + sys_perf_h(p) + 12 }
+
+fn sys_store_h(p: Pane) -> u32 {
+    let sy: u32 = sys_store_y(p)
+    if sys_perf_h(p) == 0 || p.cy + p.ch < sy + 170 { 0 } else { 170 }
+}
+
+fn draw_sys_perf_card(p: Pane, os: OsState, th: Theme) needs { Hal } {
+    let ph: u32 = sys_perf_h(p)
+    if ph == 0 { return }
+    let y: u32 = sys_perf_y(p)
+    draw_card(p.cx, y, p.cw, ph, "PERFORMANCE", th)
+
+    let cpu: u32 = cpu_load_pct(os)
+    draw_text_trans(p.cx + 14, y + 46, "CPU load", th.text_dim, 1)
+    let cx: u32 = draw_u64_trans(p.cx + 110, y + 46, cpu.to_u64(), th.text_main, 1)
+    draw_text_trans(cx, y + 46, "%", th.text_dim, 1)
+    if p.cw > 200 { draw_progress(p.cx + 170, y + 50, p.cw - 184, cpu, th.accent, th) }
+
+    draw_text_trans(p.cx + 14, y + 68, "Uptime", th.text_dim, 1)
+    let ux: u32 = draw_u64_trans(p.cx + 110, y + 68, os.uptime_sec.to_u64(), th.text_main, 1)
+    draw_text_trans(ux, y + 68, "s", th.text_dim, 1)
     let temp: u32 = Hal.cpu_temp_c()
-    if temp > 0 {
-        draw_text_trans(ux + 4, cy + 34, "s   Temp:", th.text_dim, 1)
-        let tx_t: u32 = draw_u64_trans(ux + 80, cy + 34, temp.to_u64(), if temp >= 75 { th.accent_hi } else { th.ok_col }, 1)
-        draw_text_trans(tx_t + 2, cy + 34, "C", th.text_dim, 1)
-    } else {
-        draw_text_trans(ux + 4, cy + 34, "s   RDTSC:", th.text_dim, 1)
-        if p.cw > 360 { let _ = draw_u64_trans(ux + 88, cy + 34, Hal.rdtsc(), th.text_main, 1) }
+    if temp > 0 && p.cw > 300 {
+        draw_text_trans(p.cx + 210, y + 68, "Temp", th.text_dim, 1)
+        let tx: u32 = draw_u64_trans(p.cx + 254, y + 68, temp.to_u64(), if temp >= 80 { th.warn_col } else { th.text_main }, 1)
+        draw_text_trans(tx + 2, y + 68, "C", th.text_dim, 1)
     }
 
-    let avail: u32 = if p.cw > 40 { (p.cw - 28) / 12 } else { 8 }
-    let bars: u32 = if avail > 28 { 28 } else { avail }
-    let max_bh: u32 = if ch_c > 80 { ch_c - 72 } else { 32 }
+    // Uniform sparkline with 25/50/75% gridlines
+    let gx: u32 = p.cx + 14
+    let gy: u32 = y + 96
+    let gw: u32 = if p.cw > 40 { p.cw - 28 } else { 12 }
+    let gh: u32 = if ph > 96 + 14 + 16 { ph - 96 - 14 } else { 16 }
+    Hal.fill_rect(gx, gy + gh / 4, gw, 1, th.border_dim)
+    Hal.fill_rect(gx, gy + gh / 2, gw, 1, th.border_dim)
+    Hal.fill_rect(gx, gy + (gh * 3) / 4, gw, 1, th.border_dim)
+    let fit: u32 = (gw + 3) / 9
+    let bars: u32 = if fit > 32 { 32 } else { fit }
     for bi in 0..bars {
         let idx: u32 = (os.telem_head + 32 - bars + bi) & 31
-        let sample: u32 = Hal.mem_read(TELEM_BASE + idx)
-        let bh: u32 = 6 + ((sample * (max_bh - 6)) / 255)
-        let bx: u32 = p.cx + 14 + bi * 12
-        let by: u32 = cy + ch_c - 12 - bh
-        let col: u32 = if sample > 190 { th.accent_hi } else if sample > 110 { th.accent } else { th.accent_dim }
-        Hal.fill_rounded_rect(bx, by, 8, bh, 2, col)
+        let sample: u32 = Hal.mem_read(TELEM_BASE + idx) & 255
+        let bh_raw: u32 = (sample * gh) / 255
+        let bh: u32 = if bh_raw < 4 { 4 } else if bh_raw > gh { gh } else { bh_raw }
+        let is_last: bool = (bi + 1 == bars)
+        Hal.fill_rounded_rect(gx + bi * 9, gy + gh - bh, 6, bh, 2, if is_last { th.accent_hi } else { th.accent })
     }
 }
 
 fn draw_sys_storage_card(p: Pane, th: Theme) needs { Hal } {
-    let c3y: u32 = p.cy + 148 + sys_spark_h(p) + 12
-    if p.cy + p.ch < c3y + 150 { return }
-    let card_h: u32 = p.cy + p.ch - c3y - 6
-    let ch_c: u32 = if card_h > 200 { 200 } else { card_h }
-    Hal.fill_rounded_rect(p.cx, c3y, p.cw, ch_c, 10, th.card_bg)
-    Hal.draw_rect(p.cx, c3y, p.cw, ch_c, th.border_dim)
+    let sh: u32 = sys_store_h(p)
+    if sh == 0 { return }
+    let y: u32 = sys_store_y(p)
+    draw_card(p.cx, y, p.cw, sh, "MEMORY & STORAGE", th)
+    let bw: u32 = if p.cw > 40 { p.cw - 28 } else { 12 }
 
-    draw_text_trans(p.cx + 14, c3y + 12, "KERNEL & BLOODFS", th.accent_hi, 1)
-    draw_text_trans(p.cx + 14, c3y + 38, "RAM:     ", th.text_dim, 1)
-    let rx: u32 = draw_u64_trans(p.cx + 86, c3y + 38, Hal.ram_usable_mb().to_u64(), th.ok_col, 1)
-    draw_text_trans(rx + 4, c3y + 38, "MB usable (Limine E820)", th.text_main, 1)
+    let ram_u: u32 = Hal.ram_usable_mb()
+    let ram_t: u32 = Hal.ram_total_mb()
+    draw_text_trans(p.cx + 14, y + 46, "Memory", th.text_dim, 1)
+    let rx: u32 = draw_u64_trans(p.cx + 110, y + 46, ram_u.to_u64(), th.text_main, 1)
+    draw_text_trans(rx + 8, y + 46, "MB usable", th.text_dim, 1)
+    let ram_pct: u32 = if ram_t > 0 {
+        let p64: u64 = (ram_u.to_u64() * 100) / ram_t.to_u64()
+        if p64 > 100 { 100 } else { p64.to_u32() }
+    } else { 100 }
+    draw_progress(p.cx + 14, y + 66, bw, ram_pct, th.info_col, th)
 
-    draw_text_trans(p.cx + 14, c3y + 60, "IRQ:     PIC 1000Hz + KBD/Mouse + HLT", th.text_main, 1)
-    draw_text_trans(p.cx + 14, c3y + 82, "PCI Bus: ", th.text_dim, 1)
-    let px: u32 = draw_u64_trans(p.cx + 86, c3y + 82, Hal.pci_count().to_u64(), th.accent_hi, 1)
-    draw_text_trans(px + 4, c3y + 82, "devs |", th.text_main, 1)
-    draw_text_trans(px + 60, c3y + 82, disk_mode_short(Hal.disk_present()), th.ok_col, 1)
-    if Hal.disk_gb() > 0 && p.cw > 300 {
-        let gx: u32 = draw_u64_trans(px + 100, c3y + 82, Hal.disk_gb().to_u64(), th.text_main, 1)
-        draw_text_trans(gx + 2, c3y + 82, "GB", th.text_dim, 1)
+    draw_text_trans(p.cx + 14, y + 84, "Drive", th.text_dim, 1)
+    let dx: u32 = draw_text_ret(p.cx + 110, y + 84, disk_mode_short(Hal.disk_present()), th.text_main)
+    if Hal.disk_gb() > 0 {
+        let gx: u32 = draw_u64_trans(dx + 8, y + 84, Hal.disk_gb().to_u64(), th.text_main, 1)
+        draw_text_trans(gx + 4, y + 84, "GB", th.text_dim, 1)
     }
-    draw_text_trans(p.cx + 14, c3y + 104, "Drive:   ", th.text_dim, 1)
+
+    draw_text_trans(p.cx + 14, y + 106, "Devices", th.text_dim, 1)
+    let px: u32 = draw_u64_trans(p.cx + 110, y + 106, Hal.pci_count().to_u64(), th.text_main, 1)
+    draw_text_trans(px + 8, y + 106, "PCI", th.text_dim, 1)
     let mlen: u32 = Hal.disk_model_len()
-    if mlen > 0 {
-        let cap_m: u32 = if p.cw > 110 { (p.cw - 102) / 8 } else { 12 }
-        let lim_m: u32 = if mlen > cap_m { cap_m } else { mlen }
-        for mi in 0..lim_m {
-            Hal.draw_char_trans(p.cx + 86 + mi * 8, c3y + 104, Hal.disk_model_byte(mi), th.ok_col, 1)
-        }
-    } else {
-        draw_text_trans(p.cx + 86, c3y + 104, "RAM-only (0 B heap)", th.ok_col, 1)
+    if mlen > 0 && p.cw > 300 {
+        let mx0: u32 = px + 48
+        let cap_raw: u32 = if p.cx + p.cw > mx0 + 14 { (p.cx + p.cw - mx0 - 14) / 8 } else { 0 }
+        let lim: u32 = if mlen > cap_raw { cap_raw } else { mlen }
+        for mi in 0..lim { Hal.draw_char_trans(mx0 + mi * 8, y + 106, Hal.disk_model_byte(mi), th.text_dim, 1) }
     }
 
-    if ch_c >= 168 {
-        let bw: u32 = if p.cw > 40 { p.cw - 28 } else { 120 }
-        let used_b: u32 = fs_total_bytes()
-        draw_text_trans(p.cx + 14, c3y + 130, "BloodFS: ", th.text_dim, 1)
-        let fx: u32 = draw_u64_trans(p.cx + 86, c3y + 130, fs_count().to_u64(), th.accent_hi, 1)
-        draw_text_trans(fx, c3y + 130, "/32 files (", th.text_dim, 1)
-        let bx2: u32 = draw_u64_trans(fx + 88, c3y + 130, used_b.to_u64(), th.text_main, 1)
-        draw_text_trans(bx2, c3y + 130, " B)", th.text_dim, 1)
-        Hal.fill_rounded_rect(p.cx + 14, c3y + 154, bw, 8, 4, th.bg_void)
-        let cap_total: u32 = FS_MAX_FILES * FS_FILE_CAP
-        let fill_w: u32 = 8 + ((used_b * (bw - 8)) / cap_total)
-        Hal.fill_rounded_rect(p.cx + 14, c3y + 154, fill_w, 8, 4, th.accent)
-    }
+    let used_b: u32 = fs_total_bytes()
+    let cap_total: u32 = FS_MAX_FILES * FS_FILE_CAP
+    let fs_pct: u32 = ((used_b.to_u64() * 100) / cap_total.to_u64()).to_u32()
+    draw_text_trans(p.cx + 14, y + 128, "BloodFS", th.text_dim, 1)
+    let fx: u32 = draw_u64_trans(p.cx + 110, y + 128, fs_count().to_u64(), th.text_main, 1)
+    draw_text_trans(fx, y + 128, "/32 files", th.text_dim, 1)
+    let bx2: u32 = draw_u64_trans(fx + 88, y + 128, used_b.to_u64(), th.text_main, 1)
+    draw_text_trans(bx2 + 4, y + 128, "bytes", th.text_dim, 1)
+    draw_progress(p.cx + 14, y + 148, bw, fs_pct, if fs_pct > 85 { th.warn_col } else { th.ok_col }, th)
 }
 
-fn draw_sys_pane(p: Pane, focused: bool, w: u32, h: u32, os: OsState, th: Theme) needs { Hal } {
-    draw_pane_frame(p, "System Monitor", "Live Telemetry", focused, th)
-    Hal.fill_rounded_rect(p.cx, p.cy, p.cw, 136, 10, th.card_bg)
-    Hal.draw_rect(p.cx, p.cy, p.cw, 136, th.border_dim)
-    draw_text_trans(p.cx + 14, p.cy + 12, "SYSTEM OVERVIEW", th.accent_hi, 1)
-    draw_text_trans(p.cx + 14, p.cy + 36, "OS:    BloodOS v2.0.0 (Blood)", th.text_main, 1)
-    draw_text_trans(p.cx + 14, p.cy + 58, "CPU:   ", th.text_dim, 1)
+// draw_text_trans that returns the x after the string
+fn draw_text_ret(x: u32, y: u32, s: str, fg: u32) -> u32 needs { Hal } {
+    draw_text_trans(x, y, s, fg, 1)
+    x + text_px(s, 1)
+}
+
+fn draw_sys_pane(p: Pane, focused: bool, ctl: u32, w: u32, h: u32, os: OsState, th: Theme) needs { Hal } {
+    draw_pane_frame(p, "System Monitor", "Live", focused, ctl, th)
+    draw_card(p.cx, p.cy, p.cw, 134, "OVERVIEW", th)
+    draw_text_trans(p.cx + 14, p.cy + 46, "System", th.text_dim, 1)
+    draw_text_trans(p.cx + 110, p.cy + 46, "BloodOS v2.2", th.text_main, 1)
+    draw_text_trans(p.cx + 14, p.cy + 68, "Processor", th.text_dim, 1)
     let n: u32 = Hal.cpu_brand_len()
-    for i in 0..n {
-        if 72 + i * 8 + 14 < p.cw { Hal.draw_char_trans(p.cx + 72 + i * 8, p.cy + 58, Hal.cpu_brand_byte(i), th.text_main, 1) }
-    }
-    draw_text_trans(p.cx + 14, p.cy + 80, "Disp:  ", th.text_dim, 1)
-    let dx: u32 = draw_u64_trans(p.cx + 72, p.cy + 80, w.to_u64(), th.accent_hi, 1)
-    Hal.draw_char_trans(dx, p.cy + 80, 120, th.text_dim, 1)
-    let dx2: u32 = draw_u64_trans(dx + 8, p.cy + 80, h.to_u64(), th.accent_hi, 1)
-    draw_text_trans(dx2 + 8, p.cy + 80, "32bpp", th.text_dim, 1)
-    draw_text_trans(p.cx + 14, p.cy + 102, "Theme: ", th.text_dim, 1)
-    draw_text_trans(p.cx + 72, p.cy + 102, theme_name(os.theme_id), th.ok_col, 1)
-    draw_sys_sparkline(p, os, th)
+    let cap: u32 = if p.cw > 124 { (p.cw - 124) / 8 } else { 0 }
+    let lim: u32 = if n > cap { cap } else { n }
+    for i in 0..lim { Hal.draw_char_trans(p.cx + 110 + i * 8, p.cy + 68, Hal.cpu_brand_byte(i), th.text_main, 1) }
+    draw_text_trans(p.cx + 14, p.cy + 90, "Display", th.text_dim, 1)
+    let dx: u32 = draw_u64_trans(p.cx + 110, p.cy + 90, w.to_u64(), th.text_main, 1)
+    Hal.draw_char_trans(dx, p.cy + 90, 120, th.text_dim, 1)
+    let _ = draw_u64_trans(dx + 8, p.cy + 90, h.to_u64(), th.text_main, 1)
+    draw_text_trans(p.cx + 14, p.cy + 112, "Theme", th.text_dim, 1)
+    draw_text_trans(p.cx + 110, p.cy + 112, theme_name(os.theme_id), th.text_main, 1)
+    draw_sys_perf_card(p, os, th)
     draw_sys_storage_card(p, th)
 }
 
 // ---- Workspace 2 Left: BloodFS File Manager ----
 
+// File Manager geometry (shared by draw_fm_body and the click handler)
+const FM_ROW_H: u32 = 32
+
+fn fm_btn_rect(p: Pane, k: u32) -> Rect {
+    if k == 0 { rect_new(p.cx, p.cy, 76, 28) }
+    else if k == 1 { rect_new(p.cx + 84, p.cy, 76, 28) }
+    else { rect_new(p.cx + 168, p.cy, 64, 28) }
+}
+
+fn fm_rows_y(p: Pane) -> u32 { p.cy + 68 }
+
+fn fm_vis_rows(p: Pane) -> u32 { if p.ch > 68 + FM_ROW_H { (p.ch - 68) / FM_ROW_H } else { 1 } }
+
+fn fm_row_rect(p: Pane, r: u32) -> Rect { rect_new(p.cx, fm_rows_y(p) + r * FM_ROW_H, p.cw, 28) }
+
 fn draw_fm_body(p: Pane, os: OsState, th: Theme) needs { Hal } {
     Hal.fill_rect(p.cx, p.cy, p.cw, p.ch, th.win_bg)
 
-    // Action toolbar: [+ New] [Del] [Save]
-    Hal.fill_rounded_rect(p.cx, p.cy, 66, 26, 6, th.accent)
-    draw_text_trans(p.cx + 10, p.cy + 5, "+ New", 0xFFFFFF, 1)
-    Hal.fill_rounded_rect(p.cx + 72, p.cy, 46, 26, 6, th.pill_act)
-    draw_text_trans(p.cx + 82, p.cy + 5, "Del", th.accent_hi, 1)
-    Hal.fill_rounded_rect(p.cx + 124, p.cy, 54, 26, 6, th.card_bg)
-    draw_text_trans(p.cx + 134, p.cy + 5, "Save", th.ok_col, 1)
-    if os.disk_msg == 1 && p.cw > 256 {
-        draw_text_trans(p.cx + 186, p.cy + 5, "Saved!", th.ok_col, 1)
-    } else if os.disk_msg == 2 && p.cw > 256 {
-        draw_text_trans(p.cx + 186, p.cy + 5, "RAM only", th.warn_col, 1)
+    // Action toolbar: [+ New] [Delete] [Save]
+    let bn: Rect = fm_btn_rect(p, 0)
+    Hal.fill_rounded_rect(bn.x, bn.y, bn.w, bn.h, 8, th.accent)
+    draw_text_center(bn.x, bn.w, bn.y + 6, "+ New", 0xFFFFFF, 1)
+    let bd: Rect = fm_btn_rect(p, 1)
+    Hal.fill_rounded_rect(bd.x, bd.y, bd.w, bd.h, 8, th.card_bg)
+    draw_text_center(bd.x, bd.w, bd.y + 6, "Delete", th.accent_hi, 1)
+    let bs: Rect = fm_btn_rect(p, 2)
+    Hal.fill_rounded_rect(bs.x, bs.y, bs.w, bs.h, 8, th.card_bg)
+    draw_text_center(bs.x, bs.w, bs.y + 6, "Save", th.ok_col, 1)
+    if os.disk_msg == 1 && p.cw > 320 {
+        draw_text_trans(p.cx + 248, p.cy + 6, "Saved", th.ok_col, 1)
+    } else if os.disk_msg == 2 && p.cw > 320 {
+        draw_text_trans(p.cx + 248, p.cy + 6, "RAM only", th.warn_col, 1)
     }
 
-    let list_y: u32 = p.cy + 36
-    let row_h: u32 = 28
-    let vis_rows: u32 = if p.ch > 46 { (p.ch - 46) / row_h } else { 6 }
-    let drawn: u32 = 0
+    // Column header
+    draw_text_trans(p.cx + 34, p.cy + 42, "Name", th.text_dim, 1)
+    if p.cw > 160 { draw_text_trans(p.cx + p.cw - 48, p.cy + 42, "Size", th.text_dim, 1) }
+    Hal.fill_rect(p.cx, p.cy + 62, p.cw, 1, th.border_dim)
 
+    let vis_rows: u32 = fm_vis_rows(p)
+    let drawn: u32 = 0
     for id in 0..FS_MAX_FILES {
         if fs_used(id) != 0 && drawn < vis_rows {
-            let ry: u32 = list_y + drawn * row_h
+            let r: Rect = fm_row_rect(p, drawn)
+            let ry: u32 = r.y
             let is_sel: bool = (id == os.active_file)
-            Hal.fill_rounded_rect(p.cx, ry, p.cw, 24, 6, if is_sel { th.pill_act } else { th.card_bg })
-            if is_sel { Hal.draw_rect(p.cx, ry, p.cw, 24, th.accent) }
+            if is_sel {
+                Hal.fill_rounded_rect(r.x, r.y, r.w, r.h, 8, th.pill_act)
+                Hal.fill_rounded_rect(r.x + 6, ry + 6, 3, 16, 1, th.accent)
+            } else if (drawn & 1) == 1 {
+                Hal.blend_rounded_rect(r.x, r.y, r.w, r.h, 8, th.card_bg, 120)
+            }
+            // Page glyph
+            let gc: u32 = if is_sel { th.accent_hi } else { th.text_dim }
+            Hal.draw_rect(p.cx + 14, ry + 8, 10, 12, gc)
+            Hal.fill_rect(p.cx + 16, ry + 11, 6, 1, gc)
+            Hal.fill_rect(p.cx + 16, ry + 14, 6, 1, gc)
+            Hal.fill_rect(p.cx + 16, ry + 17, 4, 1, gc)
 
             let nlen: u32 = fs_name_len(id)
-            let max_c: u32 = if p.cw > 90 { (p.cw - 84) / 8 } else { 10 }
+            let max_c: u32 = if p.cw > 110 { (p.cw - 104) / 8 } else { 4 }
             let lim: u32 = if nlen > max_c { max_c } else { nlen }
             for ci in 0..lim {
-                Hal.draw_char_trans(p.cx + 10 + ci * 8, ry + 4, fs_name_byte(id, ci), if is_sel { 0xFFFFFF } else { th.text_main }, 1)
+                Hal.draw_char_trans(p.cx + 34 + ci * 8, ry + 6, fs_name_byte(id, ci), th.text_main, 1)
             }
             if p.cw > 160 {
                 let sz: u32 = fs_size(id)
-                let sx: u32 = draw_u64_trans(p.cx + p.cw - 56, ry + 4, sz.to_u64(), th.text_dim, 1)
-                draw_text_trans(sx + 2, ry + 4, "B", th.text_dim, 1)
+                let sw: u32 = digits_u64(sz.to_u64()) * 8 + 16
+                let sx: u32 = draw_u64_trans(p.cx + p.cw - 16 - sw, ry + 6, sz.to_u64(), th.text_dim, 1)
+                draw_text_trans(sx + 8, ry + 6, "B", th.text_dim, 1)
             }
             drawn += 1
         }
     }
 }
 
-fn draw_fm_pane(p: Pane, focused: bool, os: OsState, th: Theme) needs { Hal } {
-    draw_pane_frame(p, "File Manager", "BloodFS", focused, th)
+fn draw_fm_pane(p: Pane, focused: bool, ctl: u32, os: OsState, th: Theme) needs { Hal } {
+    draw_pane_frame(p, "Files", "BloodFS", focused, ctl, th)
     draw_fm_body(p, os, th)
 }
 
@@ -1648,7 +2089,7 @@ fn ed_pos_from_click(fid: u32, target_line: u32, target_col: u32) -> u32 needs {
 
 fn draw_editor_body(p: Pane, os: OsState, th: Theme) needs { Hal } {
     Hal.fill_rounded_rect(p.cx, p.cy, p.cw, p.ch - 6, 10, th.card_bg)
-    Hal.draw_rect(p.cx, p.cy, p.cw, p.ch - 6, th.border_dim)
+    Hal.draw_rounded_border(p.cx, p.cy, p.cw, p.ch - 6, 10, th.border_dim)
 
     let fid: u32 = os.active_file
     if fid >= FS_MAX_FILES || fs_used(fid) == 0 {
@@ -1768,18 +2209,18 @@ fn draw_editor_body(p: Pane, os: OsState, th: Theme) needs { Hal } {
 }
 
 fn draw_editor_pane(p: Pane, focused: bool, os: OsState, th: Theme) needs { Hal } {
-    draw_pane_frame(p, "Text Editor", "Arrows | Ctrl+S Save", focused, th)
+    draw_pane_frame(p, "Text Editor", "", focused, 0, th)
     draw_editor_body(p, os, th)
 }
 
 // ---- Workspace 3 Left: Real PCI Hardware Inspector v2 ----
 
-fn draw_pci_pane(p: Pane, focused: bool, th: Theme) needs { Hal } {
-    draw_pane_frame(p, "PCI Hardware", "Vendor/Device DB", focused, th)
+fn draw_pci_pane(p: Pane, focused: bool, ctl: u32, th: Theme) needs { Hal } {
+    draw_pane_frame(p, "Hardware", "PCI devices", focused, ctl, th)
     Hal.fill_rounded_rect(p.cx, p.cy, p.cw, p.ch - 6, 10, th.card_bg)
-    Hal.draw_rect(p.cx, p.cy, p.cw, p.ch - 6, th.border_dim)
+    Hal.draw_rounded_border(p.cx, p.cy, p.cw, p.ch - 6, 10, th.border_dim)
 
-    draw_text_trans(p.cx + 12, p.cy + 10, "BDF     VEN:DEV   HARDWARE", th.accent_hi, 1)
+    draw_text_trans(p.cx + 12, p.cy + 10, "BDF     VEN:DEV   DEVICE", th.text_dim, 1)
     Hal.fill_rect(p.cx + 10, p.cy + 30, p.cw - 20, 1, th.border_dim)
 
     let cnt: u32 = Hal.pci_count()
@@ -1842,12 +2283,12 @@ fn memmap_type_name(t: u32) -> str {
     else { "Other" }
 }
 
-fn draw_memmap_pane(p: Pane, focused: bool, th: Theme) needs { Hal } {
-    draw_pane_frame(p, "Memory Map", "Limine E820", focused, th)
+fn draw_memmap_pane(p: Pane, focused: bool, ctl: u32, th: Theme) needs { Hal } {
+    draw_pane_frame(p, "Memory Map", "E820", focused, ctl, th)
     Hal.fill_rounded_rect(p.cx, p.cy, p.cw, p.ch - 6, 10, th.card_bg)
-    Hal.draw_rect(p.cx, p.cy, p.cw, p.ch - 6, th.border_dim)
+    Hal.draw_rounded_border(p.cx, p.cy, p.cw, p.ch - 6, 10, th.border_dim)
 
-    draw_text_trans(p.cx + 12, p.cy + 10, "BASE ADDR      SIZE      TYPE", th.accent_hi, 1)
+    draw_text_trans(p.cx + 12, p.cy + 10, "BASE ADDR      SIZE      TYPE", th.text_dim, 1)
     Hal.fill_rect(p.cx + 10, p.cy + 30, p.cw - 20, 1, th.border_dim)
 
     let cnt: u32 = Hal.memmap_count()
@@ -1924,42 +2365,89 @@ fn calc_input(mut c: CalcState, ch: u32) {
     else if ch == 61 || ch == 10 { calc_apply_op(mut c); c.op = 0 }
 }
 
+// Calculator geometry (shared by draw_calc_body and the click handler)
+fn calc_kw(p: Pane) -> u32 {
+    let raw: u32 = if p.cw > 24 + 4 * 24 { (p.cw - 24) / 4 } else { 24 }
+    if raw > 72 { 72 } else { raw }
+}
+
+fn calc_box_w(p: Pane) -> u32 { calc_kw(p) * 4 + 24 }
+
+fn calc_bx(p: Pane) -> u32 {
+    let bw: u32 = calc_box_w(p)
+    if p.cw > bw { p.cx + (p.cw - bw) / 2 } else { p.cx }
+}
+
+fn calc_key_rect(p: Pane, idx: u32) -> Rect {
+    if idx >= 16 { return rect_new(0, 0, 0, 0) }
+    let kw: u32 = calc_kw(p)
+    let col: u32 = idx % 4
+    let row: u32 = idx / 4
+    rect_new(calc_bx(p) + col * (kw + 8), p.cy + 90 + row * 56, kw, 48)
+}
+
+fn calc_key_at(p: Pane, mx: u32, my: u32) -> u32 {
+    for i in 0..16 {
+        let ii: u32 = i.to_u32()
+        if rect_hit(calc_key_rect(p, ii), mx, my) { return ii }
+    }
+    99
+}
+
+fn calc_key_char(idx: u32) -> u32 {
+    if idx == 0 { 55 } else if idx == 1 { 56 } else if idx == 2 { 57 } else if idx == 3 { 47 }
+    else if idx == 4 { 52 } else if idx == 5 { 53 } else if idx == 6 { 54 } else if idx == 7 { 42 }
+    else if idx == 8 { 49 } else if idx == 9 { 50 } else if idx == 10 { 51 } else if idx == 11 { 45 }
+    else if idx == 12 { 67 } else if idx == 13 { 48 } else if idx == 14 { 61 } else { 43 }
+}
+
+fn i64_len(v: i64) -> u32 {
+    if v < 0 { 1 + digits_u64((0 - v).to_u64()) } else { digits_u64(v.to_u64()) }
+}
+
 fn draw_calc_body(p: Pane, c: CalcState, th: Theme) needs { Hal } {
-    let cw: u32 = 296
-    let bx: u32 = if p.cw > cw { p.cx + (p.cw - cw) / 2 } else { p.cx }
+    let bw: u32 = calc_box_w(p)
+    let bx: u32 = calc_bx(p)
     let by: u32 = p.cy + 6
 
-    Hal.fill_rounded_rect(bx, by, cw, 60, 10, th.bg_void)
-    Hal.draw_rect(bx, by, cw, 60, th.border_dim)
-    if c.err == 1 { draw_text_trans(bx + 16, by + 14, "ERR (div/0)", th.accent_hi, 2) }
-    else if c.err == 2 { draw_text_trans(bx + 16, by + 14, "OVERFLOW", th.accent_hi, 2) }
-    else { let _ = draw_i64_trans(bx + 16, by + 14, c.cur, th.text_main, 2) }
-    let op_s: str = if c.op == 1 { "+" } else if c.op == 2 { "-" } else if c.op == 3 { "*" } else if c.op == 4 { "/" } else { "" }
-    draw_text_trans(bx + cw - 22, by + 20, op_s, th.accent_hi, 1)
+    // Display: bg_void r12, value right-aligned at scale 3 (scale 2 when long)
+    Hal.fill_rounded_rect(bx, by, bw, 72, 12, th.bg_void)
+    Hal.draw_rounded_border(bx, by, bw, 72, 12, th.border_dim)
+    if c.op != 0 {
+        Hal.fill_rounded_rect(bx + 10, by + 8, 24, 20, 6, th.card_bg)
+        let op_ch: u32 = if c.op == 1 { 43 } else if c.op == 2 { 45 } else if c.op == 3 { 42 } else { 47 }
+        Hal.draw_char_trans(bx + 18, by + 10, op_ch, th.accent_hi, 1)
+    }
+    if c.err != 0 {
+        let msg: str = if c.err == 1 { "Can't divide by 0" } else { "Overflow" }
+        let mw: u32 = text_px(msg, 2)
+        let mx: u32 = if bw > mw + 16 { bx + bw - 16 - mw } else { bx + 8 }
+        draw_text_trans(mx, by + 20, msg, th.accent_hi, 2)
+    } else {
+        let n: u32 = i64_len(c.cur)
+        let sc: u32 = if n * 24 + 60 <= bw { 3 } else { 2 }
+        let vw: u32 = n * 8 * sc
+        let vx: u32 = if bw > vw + 16 { bx + bw - 16 - vw } else { bx + 8 }
+        let vy: u32 = if sc == 3 { by + 12 } else { by + 20 }
+        let _ = draw_i64_trans(vx, vy, c.cur, th.text_main, sc)
+    }
 
-    let ky: u32 = by + 72
-    for r_u64 in 0..4 {
-        let r: u32 = r_u64.to_u32()
-        for col_u64 in 0..4 {
-            let col: u32 = col_u64.to_u32()
-            let kx: u32 = bx + col * 75
-            let py: u32 = ky + r * 52
-            let idx: u32 = r * 4 + col
-            let is_eq: bool = (idx == 14)
-            let is_op: bool = (col == 3 || idx == 12)
-            Hal.fill_rounded_rect(kx, py, 68, 44, 8, if is_eq { th.accent } else if is_op { th.pill_act } else { th.card_bg })
-            Hal.draw_rect(kx, py, 68, 44, th.border_dim)
-            let lbl: str = if idx == 0 { "7" } else if idx == 1 { "8" } else if idx == 2 { "9" } else if idx == 3 { "/" }
-                else if idx == 4 { "4" } else if idx == 5 { "5" } else if idx == 6 { "6" } else if idx == 7 { "*" }
-                else if idx == 8 { "1" } else if idx == 9 { "2" } else if idx == 10 { "3" } else if idx == 11 { "-" }
-                else if idx == 12 { "C" } else if idx == 13 { "0" } else if idx == 14 { "=" } else { "+" }
-            draw_text_trans(kx + 26, py + 6, lbl, if is_eq { 0xFFFFFF } else if is_op { th.accent_hi } else { th.text_main }, 2)
-        }
+    for i in 0..16 {
+        let idx: u32 = i.to_u32()
+        let k: Rect = calc_key_rect(p, idx)
+        let is_eq: bool = (idx == 14)
+        let is_clr: bool = (idx == 12)
+        let is_op: bool = (idx % 4 == 3)
+        let bg: u32 = if is_eq { th.accent } else if is_op { th.pill_act } else { th.card_bg }
+        let fg: u32 = if is_eq { 0xFFFFFF } else if is_op { th.accent_hi } else if is_clr { th.warn_col } else { th.text_main }
+        Hal.fill_rounded_rect(k.x, k.y, k.w, k.h, 12, bg)
+        let ox: u32 = if k.w > 16 { (k.w - 16) / 2 } else { 0 }
+        Hal.draw_char_trans(k.x + ox, k.y + 8, calc_key_char(idx), fg, 2)
     }
 }
 
-fn draw_calc_pane(p: Pane, focused: bool, c: CalcState, th: Theme) needs { Hal } {
-    draw_pane_frame(p, "Calculator", "Click or type", focused, th)
+fn draw_calc_pane(p: Pane, focused: bool, ctl: u32, c: CalcState, th: Theme) needs { Hal } {
+    draw_pane_frame(p, "Calculator", "", focused, ctl, th)
     draw_calc_body(p, c, th)
 }
 
@@ -1984,7 +2472,7 @@ fn cal_first_dow(year: u32, month: u32) -> u32 {
 
 fn draw_clock_body(p: Pane, os: OsState, th: Theme) needs { Hal } {
     Hal.fill_rounded_rect(p.cx, p.cy + 6, p.cw, 162, 10, th.card_bg)
-    Hal.draw_rect(p.cx, p.cy + 6, p.cw, 162, th.border_dim)
+    Hal.draw_rounded_border(p.cx, p.cy + 6, p.cw, 162, 10, th.border_dim)
     draw_text_trans(p.cx + 16, p.cy + 16, "HARDWARE RTC CLOCK & DISPLAY", th.accent_hi, 1)
 
     let tx: u32 = p.cx + 24
@@ -2019,7 +2507,7 @@ fn draw_clock_body(p: Pane, os: OsState, th: Theme) needs { Hal } {
     let sy: u32 = p.cy + 178
     if p.ch >= 306 {
         Hal.fill_rounded_rect(p.cx, sy, p.cw, 122, 10, th.card_bg)
-        Hal.draw_rect(p.cx, sy, p.cw, 122, th.border_dim)
+        Hal.draw_rounded_border(p.cx, sy, p.cw, 122, 10, th.border_dim)
         draw_text_trans(p.cx + 16, sy + 12, "STOPWATCH  (Space | R reset)", th.accent_hi, 1)
 
         let mins: u32 = (os.sw_secs / 60) % 100
@@ -2038,7 +2526,7 @@ fn draw_clock_body(p: Pane, os: OsState, th: Theme) needs { Hal } {
     let cy_cal: u32 = p.cy + 310
     if p.ch >= 520 {
         Hal.fill_rounded_rect(p.cx, cy_cal, p.cw, 204, 10, th.card_bg)
-        Hal.draw_rect(p.cx, cy_cal, p.cw, 204, th.border_dim)
+        Hal.draw_rounded_border(p.cx, cy_cal, p.cw, 204, 10, th.border_dim)
         let yr: u32 = Hal.rtc_year()
         let mo: u32 = Hal.rtc_month()
         let today: u32 = Hal.rtc_day()
@@ -2069,7 +2557,7 @@ fn draw_clock_body(p: Pane, os: OsState, th: Theme) needs { Hal } {
 }
 
 fn draw_clock_pane(p: Pane, focused: bool, os: OsState, th: Theme) needs { Hal } {
-    draw_pane_frame(p, "Clock, Display & Calendar", "RTC | TZ | Brt", focused, th)
+    draw_pane_frame(p, "Clock", "", focused, 0, th)
     draw_clock_body(p, os, th)
 }
 
@@ -2275,9 +2763,9 @@ fn web_find_jump_next(mut os: OsState, vw: u32) needs { Hal } {
 fn web_load_current(mut os: OsState) needs { Hal } {
     let plen: u32 = 0
     if web_url_eq(os, "blood://home") {
-        web_page_puts(mut plen, "<h1>BloodWeb v4</h1><p>A fast HTML &amp; hypertext browser written <b>100% in Blood</b> with zero heap allocation, persistent bookmarks, in-page Find, and live Wi-Fi/HTTPS.</p><hr><h2>Live Web &amp; Fast Readers</h2><li><a href=\"https://news.ycombinator.com\">Hacker News</a> - Live tech news &amp; discussions</li><li><a href=\"http://68k.news\">68k.news</a> - Ultra-fast retro world news reader</li><li><a href=\"https://en.m.wikipedia.org/wiki/Operating_system\">Wikipedia</a> - Mobile Wikipedia (or type <code>w topic</code> in URL bar)</li><li><a href=\"https://lobste.rs\">Lobsters</a> - Computing &amp; systems links</li><li><a href=\"http://info.cern.ch\">info.cern.ch</a> - First website ever (works on bare-metal Ethernet)</li><hr><h2>Local BloodOS Pages</h2><li><a href=\"blood://bookmarks\">blood://bookmarks</a> - Your saved BloodFS bookmarks (<code>Ctrl+D</code> to add)</li><li><a href=\"blood://sys\">blood://sys</a> - Live Hardware &amp; AHCI Storage Report</li><li><a href=\"blood://files\">blood://files</a> - Browse BloodFS v2 Disk Files</li><li><a href=\"file://index.html\">file://index.html</a> - Open editable HTML page from disk</li><li><a href=\"blood://docs\">blood://docs</a> - BloodOS v2.0.0 User Manual</li><hr><h2>Shortcuts</h2><p><code>Ctrl+L</code> URL/Search | <code>Ctrl+F</code> Find in page | <code>Ctrl+D</code> Bookmark | <code>Ctrl+R</code> Reload | <code>Space</code>/<code>PgDn</code> Scroll | <code>Backspace</code> Back</p>")
+        web_page_puts(mut plen, "<h1>BloodWeb</h1><p>A fast HTML &amp; hypertext browser written <b>100% in Blood</b> with zero heap allocation, persistent bookmarks, in-page Find, and live Wi-Fi/HTTPS.</p><hr><h2>Live Web &amp; Fast Readers</h2><li><a href=\"https://news.ycombinator.com\">Hacker News</a> - Live tech news &amp; discussions</li><li><a href=\"http://68k.news\">68k.news</a> - Ultra-fast retro world news reader</li><li><a href=\"https://en.m.wikipedia.org/wiki/Operating_system\">Wikipedia</a> - Mobile Wikipedia (or type <code>w topic</code> in URL bar)</li><li><a href=\"https://lobste.rs\">Lobsters</a> - Computing &amp; systems links</li><li><a href=\"http://info.cern.ch\">info.cern.ch</a> - First website ever (works on bare-metal Ethernet)</li><hr><h2>Local BloodOS Pages</h2><li><a href=\"blood://bookmarks\">blood://bookmarks</a> - Your saved BloodFS bookmarks (<code>Ctrl+D</code> to add)</li><li><a href=\"blood://sys\">blood://sys</a> - Live Hardware &amp; AHCI Storage Report</li><li><a href=\"blood://files\">blood://files</a> - Browse BloodFS v2 Disk Files</li><li><a href=\"file://index.html\">file://index.html</a> - Open editable HTML page from disk</li><li><a href=\"blood://docs\">blood://docs</a> - BloodOS v2.2.0 User Manual</li><hr><h2>Shortcuts</h2><p><code>Ctrl+L</code> URL/Search | <code>Ctrl+F</code> Find in page | <code>Ctrl+D</code> Bookmark | <code>Ctrl+R</code> Reload | <code>Space</code>/<code>PgDn</code> Scroll | <code>Backspace</code> Back</p>")
     } else if web_url_eq(os, "blood://bookmarks") {
-        web_page_puts(mut plen, "<h1>Saved Bookmarks</h1><p>Persisted in <code>bookmarks.txt</code> on BloodFS. Press <code>Ctrl+D</code> or click <b>+BM</b> on any page to save it.</p><hr>")
+        web_page_puts(mut plen, "<h1>Saved Bookmarks</h1><p>Persisted in <code>bookmarks.txt</code> on BloodFS. Press <code>Ctrl+D</code> or click the bookmark button on any page to save it.</p><hr>")
         let fid: u32 = fs_find_str("bookmarks.txt")
         let cnt: u32 = 0
         if fid < FS_MAX_FILES {
@@ -2312,7 +2800,7 @@ fn web_load_current(mut os: OsState) needs { Hal } {
         }
         web_page_puts(mut plen, "<hr><p><a href=\"blood://home\">Back to Home</a></p>")
     } else if web_url_eq(os, "blood://docs") {
-        web_page_puts(mut plen, "<h1>BloodOS v2.0.0 Manual</h1><p>Bare-metal x86_64 OS written in Blood (0 B heap, Limine v9).</p><hr><h2>Workspaces &amp; Shortcuts</h2><li><code>F1</code> DEV: Scrolling Terminal (PgUp/PgDn) + System Monitor</li><li><code>F2</code> FILE: BloodFS v2 (32x4KB) + Cursor Text Editor (<code>Ctrl+S</code>)</li><li><code>F3</code> HW: PCI Vendor/Device Inspector + Limine Memory Map</li><li><code>F4</code> TOOL: Calculator + RTC Clock, Timezone &amp; Brightness</li><li><code>F5</code> WEB: BloodWeb Browser | <code>F6</code> Split | <code>F7</code> Full | <code>F8</code> Launcher | <code>F10</code> Power | <code>F12</code> Screenshot</li><hr><h2>Shell Power Tools</h2><p>Try <code>wifi</code>, <code>synth</code>, <code>wp</code>, <code>split</code>, <code>ls</code>, <code>cat</code>, <code>grep</code>, <code>net</code>, <code>bright 80</code>, <code>beep</code>, <code>tz +1</code>, <code>open http://68k.news</code>, and <code>save</code>.</p><p><a href=\"blood://home\">Back to Home</a></p>")
+        web_page_puts(mut plen, "<h1>BloodOS v2.2.0 Manual</h1><p>Bare-metal x86_64 OS written in Blood (0 B heap, Limine v9).</p><hr><h2>Workspaces &amp; Shortcuts</h2><li><code>F1</code> DEV: Scrolling Terminal (PgUp/PgDn) + System Monitor</li><li><code>F2</code> FILE: BloodFS v2 (32x4KB) + Cursor Text Editor (<code>Ctrl+S</code>)</li><li><code>F3</code> HW: PCI Vendor/Device Inspector + Limine Memory Map</li><li><code>F4</code> TOOL: Calculator + RTC Clock, Timezone &amp; Brightness</li><li><code>F5</code> WEB: BloodWeb Browser | <code>F6</code> Split | <code>F7</code> Full | <code>F8</code> Launcher | <code>F10</code> Power | <code>F12</code> Screenshot</li><hr><h2>Shell Power Tools</h2><p>Try <code>wifi</code>, <code>synth</code>, <code>wp</code>, <code>split</code>, <code>ls</code>, <code>cat</code>, <code>grep</code>, <code>net</code>, <code>bright 80</code>, <code>beep</code>, <code>tz +1</code>, <code>open http://68k.news</code>, and <code>save</code>.</p><p><a href=\"blood://home\">Back to Home</a></p>")
     } else if web_url_eq(os, "blood://sys") {
         web_page_puts(mut plen, "<h1>Live System Report</h1><hr><h2>Hardware</h2><li>CPU: <b>")
         let clen: u32 = Hal.cpu_brand_len()
@@ -2385,7 +2873,7 @@ fn web_load_current(mut os: OsState) needs { Hal } {
         else { web_page_puts(mut plen, "Invalid URL") }
         web_page_puts(mut plen, "</b></li><p>Tip: run <code>net</code> in Terminal (F1) to check network status.</p><p><a href=\"blood://home\">Back to Home</a></p>")
     } else if web_url_starts(os, "https://") {
-        web_page_puts(mut plen, "<h1>HTTPS Requires Wi-Fi Edition</h1><p>Boot <b>BloodOS v2.0.0 (Wi-Fi Edition)</b> from Limine to browse live <code>https://</code> sites over Wi-Fi, or try <code>http://info.cern.ch</code> on wired Ethernet.</p><p><a href=\"blood://home\">Back to Home</a></p>")
+        web_page_puts(mut plen, "<h1>HTTPS Requires Wi-Fi Edition</h1><p>Boot <b>BloodOS v2.2.0 (Wi-Fi Edition)</b> from Limine to browse live <code>https://</code> sites over Wi-Fi, or try <code>http://info.cern.ch</code> on wired Ethernet.</p><p><a href=\"blood://home\">Back to Home</a></p>")
     } else if Hal.net_is_wifi() != 0 && os.web_url_len > 2 && web_url_starts(os, "w ") {
         // Wikipedia quick search: "w <topic>"
         let pfx: str = "https://en.m.wikipedia.org/w/index.php?search="
@@ -2520,7 +3008,7 @@ fn draw_web_body(p: Pane, mut os: OsState, th: Theme) needs { Hal } {
     let url_x: u32 = p.cx + 148
     let url_w: u32 = if p.cw > 476 { p.cw - 356 } else { 120 }
     Hal.fill_rounded_rect(url_x, ty, url_w, 28, 6, th.bg_void)
-    Hal.draw_rect(url_x, ty, url_w, 28, if os.web_url_focus != 0 { th.accent } else { th.border_dim })
+    Hal.draw_rounded_border(url_x, ty, url_w, 28, 6, if os.web_url_focus != 0 { th.accent } else { th.border_dim })
     let max_uc: u32 = if url_w > 24 { (url_w - 20) / 8 } else { 10 }
     let show_u: u32 = if os.web_url_len > max_uc { max_uc } else { os.web_url_len }
     for ui in 0..show_u {
@@ -2569,7 +3057,7 @@ fn draw_web_body(p: Pane, mut os: OsState, th: Theme) needs { Hal } {
     if os.web_find_open != 0 {
         let fy: u32 = by + 26
         Hal.fill_rounded_rect(p.cx, fy, 280, 24, 5, th.bg_void)
-        Hal.draw_rect(p.cx, fy, 280, 24, th.accent)
+        Hal.draw_rounded_border(p.cx, fy, 280, 24, 5, th.accent)
         draw_text_trans(p.cx + 8, fy + 4, "Find:", th.accent_hi, 1)
         for fi in 0..os.web_find_len {
             if fi < 27 {
@@ -2592,7 +3080,7 @@ fn draw_web_body(p: Pane, mut os: OsState, th: Theme) needs { Hal } {
     let top_used: u32 = vy - p.cy
     let vh: u32 = if p.ch > top_used + 40 { p.ch - top_used } else { 120 }
     Hal.fill_rounded_rect(vx, vy, vw, vh, 10, th.card_bg)
-    Hal.draw_rect(vx, vy, vw, vh, th.border_dim)
+    Hal.draw_rounded_border(vx, vy, vw, vh, 10, th.border_dim)
 
     // Render HTML from WEB_PAGE_BUF[0..web_page_len] using virtual Y (v_y)
     os.web_link_cnt = 0
@@ -2828,8 +3316,167 @@ fn draw_web_body(p: Pane, mut os: OsState, th: Theme) needs { Hal } {
 }
 
 fn draw_web_pane(p: Pane, mut os: OsState, th: Theme) needs { Hal } {
-    draw_pane_frame(p, "BloodWeb v4", "100% Blood HTML Engine", true, th)
+    draw_pane_frame(p, "BloodWeb", "", true, 0, th)
     draw_web_body(p, mut os, th)
+}
+
+// ---- Welcoming Empty-Desktop Dashboard (all windows on the workspace closed) ----
+// Block is 286px tall, centred in the work area (58 .. h-56). Tiles share dash_tile_rect
+// with dash_tile_at so hitboxes match the drawn cards exactly.
+
+fn dash_ok(w: u32, h: u32) -> bool { w >= 640 && h >= 480 }
+
+fn dash_top(h: u32) -> u32 {
+    let work_bot: u32 = if h > 56 { h - 56 } else { h }
+    let cy0: u32 = (58 + work_bot) / 2
+    if cy0 > 143 + 70 { cy0 - 143 } else { 70 }
+}
+
+fn dash_tile_rect(w: u32, h: u32, k: u32) -> Rect {
+    if !dash_ok(w, h) || k >= 4 { return rect_new(0, 0, 0, 0) }
+    let tx0: u32 = (w - 528) / 2
+    rect_new(tx0 + k * 136, dash_top(h) + 190, 120, 96)
+}
+
+fn dash_tile_at(w: u32, h: u32, mx: u32, my: u32) -> u32 {
+    for k in 0..4 {
+        let kk: u32 = k.to_u32()
+        if rect_hit(dash_tile_rect(w, h, kk), mx, my) { return kk }
+    }
+    99
+}
+
+// Greeting + scale-4 "HH:MM" + long date, centred on screen width, starting at `top`
+fn draw_clock_block(w: u32, top: u32, th: Theme) needs { Hal } {
+    let hr: u32 = local_hour()
+    draw_text_center(0, w, top, greeting_text(hr), th.text_dim, 1)
+    let cx0: u32 = if w > 160 { (w - 160) / 2 } else { 0 }
+    let x1: u32 = draw_2digit_trans(cx0, top + 24, hr, th.text_main, 4)
+    Hal.draw_char_trans(x1, top + 24, 58, th.accent_hi, 4)
+    let _ = draw_2digit_trans(x1 + 32, top + 24, Hal.rtc_min(), th.text_main, 4)
+
+    let yr: u32 = Hal.rtc_year()
+    let mo: u32 = Hal.rtc_month()
+    let dy: u32 = Hal.rtc_day()
+    let wd: str = weekday_name(day_of_week(yr, mo, dy))
+    let mn: str = month_name(mo)
+    let dlen: u32 = digits_u64(dy.to_u64())
+    let total: u32 = text_px(wd, 1) + 16 + dlen * 8 + 8 + text_px(mn, 1) + 8 + 32
+    let dx0: u32 = if w > total { (w - total) / 2 } else { 0 }
+    draw_text_trans(dx0, top + 96, wd, th.text_dim, 1)
+    let x: u32 = dx0 + text_px(wd, 1)
+    Hal.draw_char_trans(x, top + 96, 44, th.text_dim, 1)
+    x = draw_u64_trans(x + 16, top + 96, dy.to_u64(), th.text_dim, 1)
+    draw_text_trans(x + 8, top + 96, mn, th.text_dim, 1)
+    let _ = draw_u64_trans(x + 8 + text_px(mn, 1) + 8, top + 96, yr.to_u64(), th.text_dim, 1)
+}
+
+fn draw_dashboard(w: u32, h: u32, os: OsState, th: Theme) needs { Hal } {
+    if !dash_ok(w, h) {
+        let ey: u32 = if h > 40 { h / 2 } else { 20 }
+        draw_text_center(0, w, ey, "Pick an app in the dock to begin", th.text_dim, 1)
+        return
+    }
+    let top: u32 = dash_top(h)
+    let px: u32 = (w - 600) / 2
+    let py: u32 = top - 16
+    Hal.blend_rounded_rect(px, py, 600, 318, 20, th.bar_bg, 170)
+    Hal.draw_rounded_border(px, py, 600, 318, 20, th.border_dim)
+    top_highlight(px, py + 1, 600, 20, th)
+
+    draw_clock_block(w, top, th)
+
+    // Live summary pill: CPU | RAM | Wi-Fi
+    let pl_x: u32 = (w - 360) / 2
+    let pl_y: u32 = top + 132
+    Hal.fill_rounded_rect(pl_x, pl_y, 360, 30, 14, th.card_bg)
+    let cpu: u32 = cpu_load_pct(os)
+    let ram: u32 = Hal.ram_usable_mb()
+    let w_up: bool = Hal.net_link_up() != 0
+    let net_s: str = if Hal.net_is_wifi() != 0 { if w_up { "Wi-Fi On" } else { "Wi-Fi Off" } } else if w_up { "LAN On" } else { "Offline" }
+    let cpu_w: u32 = 32 + digits_u64(cpu.to_u64()) * 8 + 8
+    let ram_w: u32 = 32 + digits_u64(ram.to_u64()) * 8 + 24
+    let net_w: u32 = text_px(net_s, 1)
+    let total: u32 = 12 + cpu_w + 40 + 12 + ram_w + 40 + 12 + net_w
+    let x: u32 = if 360 > total { pl_x + (360 - total) / 2 } else { pl_x + 8 }
+    let ty: u32 = pl_y + 7
+    Hal.fill_rounded_rect(x, pl_y + 12, 6, 6, 2, th.accent)
+    draw_text_trans(x + 12, ty, "CPU", th.text_dim, 1)
+    let cx: u32 = draw_u64_trans(x + 44, ty, cpu.to_u64(), th.text_main, 1)
+    draw_text_trans(cx, ty, "%", th.text_dim, 1)
+    x = cx + 8
+    draw_text_trans(x + 16, ty, "|", th.border_dim, 1)
+    x += 40
+    Hal.fill_rounded_rect(x, pl_y + 12, 6, 6, 2, th.info_col)
+    draw_text_trans(x + 12, ty, "RAM", th.text_dim, 1)
+    let rxe: u32 = draw_u64_trans(x + 44, ty, ram.to_u64(), th.text_main, 1)
+    draw_text_trans(rxe + 8, ty, "MB", th.text_dim, 1)
+    x = rxe + 24
+    draw_text_trans(x + 16, ty, "|", th.border_dim, 1)
+    x += 40
+    Hal.fill_rounded_rect(x, pl_y + 12, 6, 6, 2, if w_up { th.ok_col } else { th.warn_col })
+    draw_text_trans(x + 12, ty, net_s, th.text_main, 1)
+
+    // Quick-launch tiles
+    for k in 0..4 {
+        let kk: u32 = k.to_u32()
+        let r: Rect = dash_tile_rect(w, h, kk)
+        let hov: bool = (os.hover_dash == kk + 1)
+        Hal.fill_rounded_rect(r.x, r.y, r.w, r.h, 14, if hov { th.pill_act } else { th.card_bg })
+        Hal.draw_rounded_border(r.x, r.y, r.w, r.h, 14, if hov { th.accent } else { th.border_dim })
+        top_highlight(r.x, r.y + 2, r.w, 14, th)
+        let icon: u32 = if kk == 0 { 0 } else if kk == 1 { 2 } else if kk == 2 { 8 } else { 9 }
+        draw_app_icon(icon, r.x + 44, r.y + 16, 2, th.accent_hi)
+        let lbl: str = if kk == 0 { "Terminal" } else if kk == 1 { "Files" } else if kk == 2 { "BloodWeb" } else { "Wi-Fi" }
+        draw_text_center(r.x, r.w, r.y + 62, lbl, th.text_main, 1)
+    }
+    draw_text_center(0, w, top + 312, "Pick an app below or press Apps to begin", th.text_dim, 1)
+}
+
+// ---- Shared modal geometry (draw + hit tests use the SAME rects) ----
+
+fn modal_center_rect(w: u32, h: u32, mw: u32, mh: u32, fallback_y: u32) -> Rect {
+    let x: u32 = if w > mw { (w - mw) / 2 } else { 16 }
+    let y: u32 = if h > mh { (h - mh) / 2 } else { fallback_y }
+    rect_new(x, y, mw, mh)
+}
+
+fn modal_close_rect(m: Rect) -> Rect { rect_new(m.x + m.w - 42, m.y + 13, 26, 26) }
+
+// Common modal shell: backdrop, shadow, r16 body, border_dim border, 52px header with
+// BloodOS mark, title and a drawn close [x]. Returns nothing; header divider at +52.
+fn draw_modal_shell(w: u32, h: u32, m: Rect, title: str, th: Theme, draw_backdrop: bool) needs { Hal } {
+    if draw_backdrop {
+        Hal.blend_rect(0, 0, w, h, 0x000000, if th.id == 3 { 70 } else { 110 })
+        Hal.draw_shadow(m.x, m.y, m.w, m.h, 16)
+    }
+    Hal.fill_rounded_rect(m.x, m.y, m.w, m.h, 16, th.win_bg)
+    Hal.draw_rounded_border(m.x, m.y, m.w, m.h, 16, th.border_dim)
+    top_highlight(m.x, m.y + 2, m.w, 16, th)
+    draw_blood_mark(m.x + 14, m.y + 13, th.accent, 0xFFFFFF, th)
+    draw_text_trans(m.x + 50, m.y + 18, title, th.text_main, 1)
+    let c: Rect = modal_close_rect(m)
+    Hal.fill_rounded_rect(c.x, c.y, c.w, c.h, 8, th.card_bg)
+    draw_x_glyph(c.x + 9, c.y + 9, 1, th.text_dim)
+    Hal.fill_rect(m.x + 12, m.y + 52, m.w - 24, 1, th.border_dim)
+}
+
+// Padlock glyph, 14s x 14s footprint
+fn draw_lock_glyph(x: u32, y: u32, s: u32, c: u32, bg: u32) needs { Hal } {
+    if s == 0 { return }
+    Hal.draw_rounded_border(x + 3 * s, y, 8 * s, 9 * s, 4 * s - 1, c)
+    Hal.fill_rounded_rect(x + 1 * s, y + 5 * s, 12 * s, 9 * s, 2 * s, c)
+    Hal.fill_rect(x + 6 * s, y + 8 * s, 2 * s, 3 * s, bg)
+}
+
+// Reboot glyph (ring with notch + arrow tip), 14s x 14s footprint
+fn draw_reboot_glyph(x: u32, y: u32, s: u32, c: u32, bg: u32) needs { Hal } {
+    if s == 0 { return }
+    Hal.draw_rounded_border(x + 1 * s, y + 1 * s, 12 * s, 12 * s, 6 * s - 1, c)
+    Hal.fill_rect(x + 8 * s, y, 6 * s, 5 * s, bg)
+    Hal.fill_rect(x + 8 * s, y, 1 * s, 5 * s, c)
+    Hal.fill_rect(x + 9 * s, y + 1 * s, 1 * s, 3 * s, c)
+    Hal.fill_rect(x + 10 * s, y + 2 * s, 1 * s, 1 * s, c)
 }
 
 // ---- Command Palette Launcher, Modals, Context Menu & Lock Screen ----
@@ -2850,39 +3497,75 @@ fn play_blood_chime() needs { Hal } {
     Hal.play_tone(1046, 140)
 }
 
-fn draw_launcher(w: u32, h: u32, sel: u32, th: Theme, draw_backdrop: bool) needs { Hal } {
-    let lw: u32 = 400
-    let lh: u32 = 388
-    let lx: u32 = if w > lw { (w - lw) / 2 } else { 16 }
-    let ly: u32 = if h > lh { (h - lh) / 2 } else { 54 }
+fn launcher_rect(w: u32, h: u32) -> Rect { modal_center_rect(w, h, 440, 416, 54) }
 
-    if draw_backdrop {
-        Hal.blend_rect(0, 0, w, h, 0x000000, 125)
-        Hal.draw_shadow(lx, ly, lw, lh, 14)
+fn launcher_row_rect(w: u32, h: u32, i: u32) -> Rect {
+    if i >= 10 { return rect_new(0, 0, 0, 0) }
+    let l: Rect = launcher_rect(w, h)
+    let extra: u32 = if i >= 5 { 9 } else { 0 }
+    rect_new(l.x + 14, l.y + 60 + i * 34 + extra, l.w - 28, 30)
+}
+
+fn launcher_item_at(w: u32, h: u32, mx: u32, my: u32) -> u32 {
+    for i in 0..10 {
+        let ii: u32 = i.to_u32()
+        if rect_hit(launcher_row_rect(w, h, ii), mx, my) { return ii }
     }
-    Hal.fill_rounded_rect(lx, ly, lw, lh, 14, th.win_bg)
-    Hal.draw_rounded_border(lx, ly, lw, lh, 14, th.accent)
+    99
+}
 
-    draw_blood_badge(lx + 16, ly + 14, 24, 6, 1, th.accent)
-    draw_text_trans(lx + 48, ly + 18, "BloodOS Launcher  (Up/Down/Enter)", th.text_main, 1)
-    Hal.fill_rect(lx + 12, ly + 48, lw - 24, 1, th.border_dim)
+fn launcher_label(i: u32) -> str {
+    if i == 0 { "Terminal & Monitor" } else if i == 1 { "Files & Editor" }
+    else if i == 2 { "Hardware & Memory" } else if i == 3 { "Calculator & Clock" }
+    else if i == 4 { "BloodWeb Browser" } else if i == 5 { "Wi-Fi Networks" }
+    else if i == 6 { "Change Wallpaper" } else if i == 7 { "Change Theme" }
+    else if i == 8 { "Power Options" } else { "Lock Screen" }
+}
 
-    for i_u64 in 0..10 {
-        let i: u32 = i_u64.to_u32()
-        let iy: u32 = ly + 56 + i * 32
-        let is_s: bool = (i == sel)
-        Hal.fill_rounded_rect(lx + 14, iy, lw - 28, 26, 7, if is_s { th.accent } else { th.card_bg })
-        let lbl: str = if i == 0 { "Workspace 1: Terminal + Monitor" }
-            else if i == 1 { "Workspace 2: File Manager + Editor" }
-            else if i == 2 { "Workspace 3: PCI Hardware + MemMap" }
-            else if i == 3 { "Workspace 4: Calculator + Clock" }
-            else if i == 4 { "Workspace 5: BloodWeb HTML Browser" }
-            else if i == 5 { "Wi-Fi Networks (Scan & Connect)" }
-            else if i == 6 { "Cycle Wallpaper (Glow/Stars/Grid)" }
-            else if i == 7 { "Switch Live Theme" }
-            else if i == 8 { "Power & Session Menu" }
-            else { "Lock Screen" }
-        draw_text_trans(lx + 26, iy + 5, lbl, if is_s { 0xFFFFFF } else { th.text_main }, 1)
+fn draw_launcher_icon(i: u32, x: u32, y: u32, c: u32, bg: u32) needs { Hal } {
+    if i == 0 { draw_app_icon(0, x, y, 1, c) }
+    else if i == 1 { draw_app_icon(2, x, y, 1, c) }
+    else if i == 2 { draw_app_icon(4, x, y, 1, c) }
+    else if i == 3 { draw_app_icon(6, x, y, 1, c) }
+    else if i == 4 { draw_app_icon(8, x, y, 1, c) }
+    else if i == 5 { draw_app_icon(9, x, y, 1, c) }
+    else if i == 6 {
+        Hal.draw_rect(x, y + 2, 16, 12, c)
+        Hal.fill_rect(x + 3, y + 9, 4, 3, c)
+        Hal.fill_rect(x + 6, y + 7, 4, 5, c)
+        Hal.fill_rect(x + 10, y + 5, 3, 3, c)
+    }
+    else if i == 7 {
+        Hal.draw_rounded_border(x + 1, y + 1, 14, 14, 6, c)
+        Hal.fill_rounded_rect(x + 4, y + 4, 8, 8, 3, c)
+    }
+    else if i == 8 { draw_power_glyph(x + 2, y, 1, c, bg) }
+    else { draw_lock_glyph(x + 1, y + 1, 1, c, bg) }
+}
+
+fn draw_launcher(w: u32, h: u32, sel: u32, th: Theme, draw_backdrop: bool) needs { Hal } {
+    let l: Rect = launcher_rect(w, h)
+    draw_modal_shell(w, h, l, "Apps", th, draw_backdrop)
+    draw_text_trans(l.x + l.w - 158, l.y + 18, "Enter to open", th.text_dim, 1)
+    Hal.fill_rect(l.x + 20, l.y + 232, l.w - 40, 1, th.border_dim)
+
+    let mx: u32 = Hal.mouse_x()
+    let my: u32 = Hal.mouse_y()
+    for i in 0..10 {
+        let ii: u32 = i.to_u32()
+        let r: Rect = launcher_row_rect(w, h, ii)
+        let is_s: bool = (ii == sel)
+        let hov: bool = rect_hit(r, mx, my)
+        let bg: u32 = if is_s { th.accent } else if hov { th.card_bg } else { th.win_bg }
+        if is_s || hov { Hal.fill_rounded_rect(r.x, r.y, r.w, r.h, 8, bg) }
+        let fg: u32 = if is_s { 0xFFFFFF } else { th.text_main }
+        draw_launcher_icon(ii, r.x + 12, r.y + 7, if is_s { 0xFFFFFF } else { th.accent_hi }, bg)
+        draw_text_trans(r.x + 40, r.y + 7, launcher_label(ii), fg, 1)
+        if ii < 5 {
+            let tag: str = if ii == 0 { "Dev" } else if ii == 1 { "Files" } else if ii == 2 { "HW" } else if ii == 3 { "Tools" } else { "Web" }
+            let tw: u32 = text_px(tag, 1)
+            draw_text_trans(r.x + r.w - 12 - tw, r.y + 7, tag, if is_s { 0xFFFFFF } else { th.text_dim }, 1)
+        }
     }
 }
 
@@ -2904,185 +3587,184 @@ fn wifi_select_ssid(mut os: OsState, idx: u32) needs { Hal } {
     os.wifi_open = 2
 }
 
+fn wifi_rect(w: u32, h: u32) -> Rect { modal_center_rect(w, h, 440, 420, 54) }
+fn wifi_scan_rect(m: Rect) -> Rect { rect_new(m.x + m.w - 114, m.y + 13, 64, 26) }
+fn wifi_row_rect(m: Rect, i: u32) -> Rect { rect_new(m.x + 16, m.y + 64 + i * 38, m.w - 32, 34) }
+// k: 0 = Back, 1 = Connect (right-aligned 96x32 buttons)
+fn wifi_btn_rect(m: Rect, k: u32) -> Rect {
+    if k == 1 { rect_new(m.x + m.w - 116, m.y + 198, 96, 32) } else { rect_new(m.x + m.w - 220, m.y + 198, 96, 32) }
+}
+
 fn draw_wifi_modal(w: u32, h: u32, os: OsState, th: Theme, draw_backdrop: bool) needs { Hal } {
-    let mw: u32 = 440
-    let mh: u32 = 396
-    let mx0: u32 = if w > mw { (w - mw) / 2 } else { 16 }
-    let my0: u32 = if h > mh { (h - mh) / 2 } else { 54 }
-
-    if draw_backdrop {
-        Hal.blend_rect(0, 0, w, h, 0x000000, 125)
-        Hal.draw_shadow(mx0, my0, mw, mh, 14)
-    }
-    Hal.fill_rounded_rect(mx0, my0, mw, mh, 14, th.win_bg)
-    Hal.draw_rounded_border(mx0, my0, mw, mh, 14, th.accent)
-
-    draw_blood_badge(mx0 + 16, my0 + 12, 24, 6, 1, th.accent)
-    draw_text_trans(mx0 + 48, my0 + 16, "Wi-Fi Network Switcher", th.text_main, 1)
-
-    Hal.fill_rounded_rect(mx0 + mw - 104, my0 + 12, 56, 24, 6, th.card_bg)
-    Hal.draw_rect(mx0 + mw - 104, my0 + 12, 56, 24, th.border_dim)
-    draw_text_trans(mx0 + mw - 92, my0 + 16, "Scan", th.ok_col, 1)
-
-    Hal.fill_rounded_rect(mx0 + mw - 40, my0 + 12, 26, 24, 6, th.pill_act)
-    draw_text_trans(mx0 + mw - 31, my0 + 16, "X", th.accent_hi, 1)
-    Hal.fill_rect(mx0 + 12, my0 + 46, mw - 24, 1, th.border_dim)
+    let m: Rect = wifi_rect(w, h)
+    draw_modal_shell(w, h, m, "Wi-Fi", th, draw_backdrop)
+    let sc: Rect = wifi_scan_rect(m)
+    Hal.fill_rounded_rect(sc.x, sc.y, sc.w, sc.h, 8, th.card_bg)
+    draw_text_center(sc.x, sc.w, sc.y + 5, "Scan", th.ok_col, 1)
 
     if os.wifi_open == 1 {
         if os.wifi_status == 1 {
-            draw_text_trans(mx0 + 24, my0 + 72, "Scanning nearby Wi-Fi networks...", th.ok_col, 1)
+            draw_text_trans(m.x + 24, m.y + 76, "Scanning for nearby networks...", th.text_main, 1)
         } else if os.wifi_count == 0 {
             if Hal.net_is_wifi() == 0 {
-                draw_text_trans(mx0 + 24, my0 + 72, "Wi-Fi unavailable in bare-metal mode.", th.warn_col, 1)
-                draw_text_trans(mx0 + 24, my0 + 98, "Boot BloodOS v2.0.0 Wi-Fi Edition for wireless.", th.text_dim, 1)
+                draw_text_trans(m.x + 24, m.y + 76, "Wi-Fi isn't available on this device.", th.text_dim, 1)
+                draw_text_trans(m.x + 24, m.y + 100, "Start the BloodOS Wi-Fi Edition to go wireless.", th.text_dim, 1)
             } else {
-                draw_text_trans(mx0 + 24, my0 + 72, "No Wi-Fi networks found.", th.warn_col, 1)
-                draw_text_trans(mx0 + 24, my0 + 98, "Click [Scan] or press R to retry.", th.text_dim, 1)
+                draw_text_trans(m.x + 24, m.y + 76, "No networks found.", th.text_main, 1)
+                draw_text_trans(m.x + 24, m.y + 100, "Press Scan or R to try again.", th.text_dim, 1)
             }
         } else {
             let lim: u32 = if os.wifi_count > 8 { 8 } else { os.wifi_count }
             for i in 0..lim {
-                let ry: u32 = my0 + 58 + i * 36
+                let r: Rect = wifi_row_rect(m, i)
                 let is_sel: bool = (i == os.wifi_sel)
-                Hal.fill_rounded_rect(mx0 + 16, ry, mw - 32, 30, 7, if is_sel { th.pill_act } else { th.card_bg })
-                if is_sel { Hal.draw_rect(mx0 + 16, ry, mw - 32, 30, th.accent) }
-
+                Hal.fill_rounded_rect(r.x, r.y, r.w, r.h, 8, if is_sel { th.pill_act } else { th.card_bg })
+                if is_sel { Hal.draw_rounded_border(r.x, r.y, r.w, r.h, 8, th.accent) }
+                let raw_rssi: u32 = Hal.wifi_rssi(i)
+                let rssi: u32 = if raw_rssi > 100 { 100 } else { raw_rssi }
+                let lvl: u32 = if rssi >= 80 { 4 } else if rssi >= 60 { 3 } else if rssi >= 35 { 2 } else if rssi >= 10 { 1 } else { 0 }
+                draw_signal_bars(r.x + 12, r.y + 24, lvl, 1, th.text_main, th.border_dim)
                 let slen: u32 = Hal.wifi_ssid_len(i)
-                let show_s: u32 = if slen > 28 { 28 } else { slen }
+                let show_s: u32 = if slen > 36 { 36 } else { slen }
                 for ci in 0..show_s {
                     let ch: u32 = Hal.wifi_ssid_byte(i, ci)
                     if ch >= 32 && ch <= 126 {
-                        Hal.draw_char_trans(mx0 + 26 + ci * 8, ry + 7, ch, if is_sel { 0xFFFFFF } else { th.text_main }, 1)
+                        Hal.draw_char_trans(r.x + 40 + ci * 8, r.y + 9, ch, th.text_main, 1)
                     }
                 }
-
-                // Signal bars + percentage
-                let raw_rssi: u32 = Hal.wifi_rssi(i)
-                let rssi: u32 = if raw_rssi > 100 { 100 } else { raw_rssi }
-                let bcol: u32 = if rssi >= 60 { th.ok_col } else if rssi >= 30 { th.warn_col } else { th.accent_hi }
-                let bx0: u32 = mx0 + mw - 116
-                for bi_u64 in 0..4 {
-                    let bi: u32 = bi_u64.to_u32()
-                    let bh: u32 = 5 + bi * 4
-                    let thresh: u32 = if bi == 0 { 10 } else if bi == 1 { 35 } else if bi == 2 { 60 } else { 80 }
-                    let lit: bool = (rssi >= thresh)
-                    Hal.fill_rect(bx0 + bi * 6, ry + 24 - bh, 4, bh, if lit { bcol } else { th.border_dim })
-                }
-                let rx_p: u32 = draw_u64_trans(mx0 + mw - 78, ry + 7, rssi.to_u64(), bcol, 1)
-                draw_text_trans(rx_p, ry + 7, "%", th.text_dim, 1)
+                let pw: u32 = digits_u64(rssi.to_u64()) * 8 + 8
+                let rx_p: u32 = draw_u64_trans(r.x + r.w - 14 - pw, r.y + 9, rssi.to_u64(), th.text_dim, 1)
+                draw_text_trans(rx_p, r.y + 9, "%", th.text_dim, 1)
             }
         }
-        draw_text_trans(mx0 + 20, my0 + mh - 28, "Click SSID or Enter to connect | R scan | Esc close", th.text_dim, 1)
+        draw_text_trans(m.x + 24, m.y + m.h - 30, "Click a network to connect  |  R to rescan", th.text_dim, 1)
     } else if os.wifi_open == 2 {
-        draw_text_trans(mx0 + 20, my0 + 66, "Selected Network:", th.text_dim, 1)
-        let show_n: u32 = if os.wifi_ssid_len > 36 { 36 } else { os.wifi_ssid_len }
+        draw_text_trans(m.x + 24, m.y + 68, "Network", th.text_dim, 1)
+        let show_n: u32 = if os.wifi_ssid_len > 44 { 44 } else { os.wifi_ssid_len }
         for ci in 0..show_n {
             let ch: u32 = Hal.mem_read(WIFI_SSID_BUF + ci)
             if ch >= 32 && ch <= 126 {
-                Hal.draw_char_trans(mx0 + 20 + ci * 8, my0 + 88, ch, th.accent_hi, 1)
+                Hal.draw_char_trans(m.x + 24 + ci * 8, m.y + 88, ch, th.text_main, 1)
             }
         }
-        draw_text_trans(mx0 + 20, my0 + 122, "Password (leave empty for open network):", th.text_dim, 1)
-        Hal.fill_rounded_rect(mx0 + 20, my0 + 146, mw - 40, 32, 7, th.bg_void)
-        Hal.draw_rect(mx0 + 20, my0 + 146, mw - 40, 32, th.accent)
+        draw_text_trans(m.x + 24, m.y + 120, "Password (leave empty for an open network)", th.text_dim, 1)
+        Hal.fill_rounded_rect(m.x + 20, m.y + 142, m.w - 40, 36, 10, th.bg_void)
+        Hal.draw_rounded_border(m.x + 20, m.y + 142, m.w - 40, 36, 10, th.accent)
         let show_p: u32 = if os.wifi_pass_len > 44 { 44 } else { os.wifi_pass_len }
         for pi in 0..show_p {
-            Hal.draw_char_trans(mx0 + 30 + pi * 8, my0 + 154, 42, th.text_main, 1)
+            Hal.draw_char_trans(m.x + 32 + pi * 8, m.y + 152, 42, th.text_main, 1)
         }
-        Hal.fill_rounded_rect(mx0 + 30 + show_p * 8, my0 + 154, 3, 15, 1, th.accent_hi)
+        Hal.fill_rounded_rect(m.x + 32 + show_p * 8, m.y + 152, 3, 15, 1, th.accent_hi)
 
-        Hal.fill_rounded_rect(mx0 + 20, my0 + 198, 110, 32, 7, th.accent)
-        draw_text_trans(mx0 + 46, my0 + 206, "Connect", 0xFFFFFF, 1)
-        Hal.fill_rounded_rect(mx0 + 142, my0 + 198, 90, 32, 7, th.card_bg)
-        Hal.draw_rect(mx0 + 142, my0 + 198, 90, 32, th.border_dim)
-        draw_text_trans(mx0 + 170, my0 + 206, "Back", th.text_main, 1)
-        Hal.fill_rounded_rect(mx0 + 244, my0 + 198, 90, 32, 7, th.card_bg)
-        Hal.draw_rect(mx0 + 244, my0 + 198, 90, 32, th.border_dim)
-        draw_text_trans(mx0 + 265, my0 + 206, "Cancel", th.text_dim, 1)
+        let bb: Rect = wifi_btn_rect(m, 0)
+        Hal.fill_rounded_rect(bb.x, bb.y, bb.w, bb.h, 8, th.card_bg)
+        draw_text_center(bb.x, bb.w, bb.y + 8, "Back", th.text_main, 1)
+        let cb: Rect = wifi_btn_rect(m, 1)
+        Hal.fill_rounded_rect(cb.x, cb.y, cb.w, cb.h, 8, th.accent)
+        draw_text_center(cb.x, cb.w, cb.y + 8, "Connect", 0xFFFFFF, 1)
 
         if os.wifi_status == 2 {
-            draw_text_trans(mx0 + 20, my0 + 252, "Connecting to Wi-Fi network...", th.ok_col, 1)
+            draw_text_trans(m.x + 24, m.y + 252, "Connecting...", th.ok_col, 1)
         }
-        draw_text_trans(mx0 + 20, my0 + mh - 28, "Type password & press Enter | Esc back", th.text_dim, 1)
+        draw_text_trans(m.x + 24, m.y + m.h - 30, "Enter to connect  |  Esc to go back", th.text_dim, 1)
     }
+}
+
+fn power_rect(w: u32, h: u32) -> Rect { modal_center_rect(w, h, 420, 196, 80) }
+fn power_btn_rect(m: Rect, i: u32) -> Rect {
+    if i >= 4 { return rect_new(0, 0, 0, 0) }
+    rect_new(m.x + 20 + i * 96, m.y + 72, 88, 76)
+}
+fn power_btn_at(w: u32, h: u32, mx: u32, my: u32) -> u32 {
+    let m: Rect = power_rect(w, h)
+    for i in 0..4 {
+        let ii: u32 = i.to_u32()
+        if rect_hit(power_btn_rect(m, ii), mx, my) { return ii }
+    }
+    99
 }
 
 fn draw_power_modal(w: u32, h: u32, sel: u32, th: Theme, draw_backdrop: bool) needs { Hal } {
-    let pw: u32 = 408
-    let ph: u32 = 186
-    let px: u32 = if w > pw { (w - pw) / 2 } else { 16 }
-    let py: u32 = if h > ph { (h - ph) / 2 } else { 80 }
-
-    if draw_backdrop {
-        Hal.blend_rect(0, 0, w, h, 0x000000, 125)
-        Hal.draw_shadow(px, py, pw, ph, 14)
+    let m: Rect = power_rect(w, h)
+    draw_modal_shell(w, h, m, "Power", th, draw_backdrop)
+    draw_text_trans(m.x + 102, m.y + 18, "BloodOS v2.2", th.text_dim, 1)
+    for i in 0..4 {
+        let ii: u32 = i.to_u32()
+        let b: Rect = power_btn_rect(m, ii)
+        let is_s: bool = (ii == sel)
+        let bg: u32 = if is_s { th.accent } else { th.card_bg }
+        Hal.fill_rounded_rect(b.x, b.y, b.w, b.h, 12, bg)
+        if !is_s { Hal.draw_rounded_border(b.x, b.y, b.w, b.h, 12, if ii == 2 { th.accent_dim } else { th.border_dim }) }
+        let fg: u32 = if is_s { 0xFFFFFF } else if ii == 2 { th.accent_hi } else { th.text_main }
+        let gx: u32 = b.x + 30
+        let gy: u32 = b.y + 14
+        if ii == 0 { draw_lock_glyph(gx, gy, 2, fg, bg) }
+        else if ii == 1 { draw_reboot_glyph(gx, gy, 2, fg, bg) }
+        else if ii == 2 { draw_power_glyph(gx + 2, gy - 1, 2, fg, bg) }
+        else { draw_x_glyph(gx + 5, gy + 5, 2, fg) }
+        let lbl: str = if ii == 0 { "Lock" } else if ii == 1 { "Restart" } else if ii == 2 { "Shut Down" } else { "Cancel" }
+        draw_text_center(b.x, b.w, b.y + 50, lbl, fg, 1)
     }
-    Hal.fill_rounded_rect(px, py, pw, ph, 14, th.win_bg)
-    Hal.draw_rounded_border(px, py, pw, ph, 14, th.accent)
+    draw_text_trans(m.x + 20, m.y + m.h - 30, "Arrows + Enter to choose  |  Esc to cancel", th.text_dim, 1)
+}
 
-    draw_blood_badge(px + 18, py + 16, 26, 7, 1, th.accent)
-    draw_text_trans(px + 54, py + 20, "Power & Session  (BloodOS v2.0.0)", th.text_main, 1)
-    Hal.fill_rect(px + 14, py + 54, pw - 28, 1, th.border_dim)
-    draw_text_trans(px + 20, py + 70, "Select action (Arrows + Enter or Click):", th.text_dim, 1)
+// Context menu: 208x200, rows h28 at +6+i*30 (+9 after the divider before "Power Menu")
+const CTX_W: u32 = 208
+const CTX_H: u32 = 200
 
-    let bx0: u32 = px + 20
-    let by0: u32 = py + 104
-    for i_u64 in 0..4 {
-        let i: u32 = i_u64.to_u32()
-        let bx: u32 = bx0 + i * 94
-        let is_s: bool = (i == sel)
-        let bg: u32 = if is_s { th.accent } else if i == 2 { th.pill_act } else { th.card_bg }
-        Hal.fill_rounded_rect(bx, by0, 86, 40, 8, bg)
-        if !is_s { Hal.draw_rect(bx, by0, 86, 40, if i == 2 { th.accent_dim } else { th.border_dim }) }
-        let lbl: str = if i == 0 { "Lock" } else if i == 1 { "Reboot" } else if i == 2 { "Power Off" } else { "Cancel" }
-        let lx_off: u32 = if i == 0 { 27 } else if i == 2 { 7 } else { 19 }
-        let fg: u32 = if is_s { 0xFFFFFF } else if i == 2 { th.accent_hi } else { th.text_main }
-        draw_text_trans(bx + lx_off, by0 + 12, lbl, fg, 1)
+fn ctx_row_rect(os: OsState, i: u32) -> Rect {
+    if i >= 6 { return rect_new(0, 0, 0, 0) }
+    let extra: u32 = if i >= 4 { 9 } else { 0 }
+    rect_new(os.ctx_x + 6, os.ctx_y + 6 + i * 30 + extra, CTX_W - 12, 28)
+}
+
+fn ctx_item_at(os: OsState, mx: u32, my: u32) -> u32 {
+    for i in 0..6 {
+        let ii: u32 = i.to_u32()
+        if rect_hit(ctx_row_rect(os, ii), mx, my) { return ii }
     }
-    draw_text_trans(px + 20, py + ph - 26, "Esc or F10 to cancel", th.text_dim, 1)
+    99
 }
 
 fn draw_context_menu(os: OsState, th: Theme, draw_shadow: bool) needs { Hal } {
-    let cw: u32 = 196
-    let ch: u32 = 196
-    if draw_shadow { Hal.draw_shadow(os.ctx_x, os.ctx_y, cw, ch, 10) }
-    Hal.fill_rounded_rect(os.ctx_x, os.ctx_y, cw, ch, 10, th.win_bg)
-    Hal.draw_rounded_border(os.ctx_x, os.ctx_y, cw, ch, 10, th.accent)
+    if draw_shadow { Hal.draw_shadow(os.ctx_x, os.ctx_y, CTX_W, CTX_H, 10) }
+    Hal.fill_rounded_rect(os.ctx_x, os.ctx_y, CTX_W, CTX_H, 10, th.win_bg)
+    Hal.draw_rounded_border(os.ctx_x, os.ctx_y, CTX_W, CTX_H, 10, th.border_dim)
+    Hal.fill_rect(os.ctx_x + 12, os.ctx_y + 130, CTX_W - 24, 1, th.border_dim)
 
     let mx: u32 = Hal.mouse_x()
     let my: u32 = Hal.mouse_y()
-    for i_u64 in 0..6 {
-        let i: u32 = i_u64.to_u32()
-        let iy: u32 = os.ctx_y + 8 + i * 30
-        let hov: bool = (mx >= os.ctx_x + 6 && mx <= os.ctx_x + cw - 6 && my >= iy && my < iy + 26)
-        Hal.fill_rounded_rect(os.ctx_x + 6, iy, cw - 12, 26, 6, if hov { th.accent } else { th.card_bg })
-        let lbl: str = if i == 0 { "Switch Theme" }
-            else if i == 1 { "Toggle Fullscreen" }
-            else if i == 2 { "Wi-Fi Networks" }
-            else if i == 3 { "Save Screenshot" }
-            else if i == 4 { "Power Menu" }
+    for i in 0..6 {
+        let ii: u32 = i.to_u32()
+        let r: Rect = ctx_row_rect(os, ii)
+        let hov: bool = rect_hit(r, mx, my)
+        if hov { Hal.fill_rounded_rect(r.x, r.y, r.w, r.h, 6, th.accent) }
+        let lbl: str = if ii == 0 { "Change Theme" }
+            else if ii == 1 { "Toggle Fullscreen" }
+            else if ii == 2 { "Wi-Fi Networks" }
+            else if ii == 3 { "Save Screenshot" }
+            else if ii == 4 { "Power Menu" }
             else { "Lock Screen" }
-        draw_text_trans(os.ctx_x + 16, iy + 5, lbl, if hov { 0xFFFFFF } else { th.text_main }, 1)
+        draw_text_trans(r.x + 14, r.y + 6, lbl, if hov { 0xFFFFFF } else { th.text_main }, 1)
     }
 }
 
 fn draw_lock_screen(w: u32, h: u32, os: OsState, th: Theme) needs { Hal } {
     draw_wallpaper_layer(w, h, os, th)
-    Hal.blend_rect(0, 0, w, h, 0x000000, 110)
-    let cx: u32 = w / 2
-    let cy: u32 = h / 2
-    let bx: u32 = if cx > 190 { cx - 190 } else { 16 }
-    let by: u32 = if cy > 110 { cy - 110 } else { 40 }
-
-    Hal.draw_shadow(bx, by, 380, 220, 18)
-    Hal.blend_rounded_rect(bx, by, 380, 220, 18, th.win_bg, 220)
-    Hal.draw_rounded_border(bx, by, 380, 220, 18, th.accent)
-
-    draw_blood_badge(bx + 166, by + 20, 48, 12, 2, th.accent)
-    let x1: u32 = draw_2digit_trans(bx + 110, by + 84, local_hour(), th.text_main, 4)
-    Hal.draw_char_trans(x1, by + 84, 58, th.accent, 4)
-    let _ = draw_2digit_trans(x1 + 32, by + 84, Hal.rtc_min(), th.text_main, 4)
-    draw_text_trans(bx + 66, by + 174, "Press any key or click to unlock", th.text_dim, 1)
+    Hal.blend_rect(0, 0, w, h, 0x000000, if th.id == 3 { 40 } else { 110 })
+    let top: u32 = if h > 200 { h / 2 - 90 } else { 40 }
+    let mx: u32 = if w > 52 { (w - 52) / 2 } else { 0 }
+    if top >= 70 {
+        Hal.fill_rounded_rect(mx, top - 70, 52, 52, 14, th.accent)
+        if th.id != 3 { Hal.blend_rounded_rect(mx, top - 70, 52, 26, 14, 0xFFFFFF, 22) }
+        draw_drop(mx + 16, top - 61, 2, 0xFFFFFF)
+    }
+    draw_clock_block(w, top, th)
+    let pw: u32 = 264
+    let px: u32 = if w > pw { (w - pw) / 2 } else { 0 }
+    Hal.blend_rounded_rect(px, top + 140, pw, 34, 16, th.bar_bg, 200)
+    Hal.draw_rounded_border(px, top + 140, pw, 34, 16, th.border_dim)
+    draw_text_center(px, pw, top + 149, "Press any key to unlock", th.text_dim, 1)
     Hal.present()
 }
 
@@ -3100,27 +3782,23 @@ fn redraw_all(mut app: AppV2State, mut os: OsState, mut t: TermState, c: CalcSta
     let p1: Pane = get_pane_win(w, h, os, 1)
     let v0: bool = pane_is_visible(os, 0)
     let v1: bool = pane_is_visible(os, 1)
+    let c0: u32 = chrome_ctl(os, 0)
+    let c1: u32 = chrome_ctl(os, 1)
 
     if !v0 && !v1 {
-        let ew: u32 = 388
-        let eh: u32 = 44
-        let ex: u32 = if w > ew { (w - ew) / 2 } else { 16 }
-        let ey: u32 = if h > eh + 40 { (h - eh) / 2 } else { 120 }
-        Hal.blend_rounded_rect(ex, ey, ew, eh, 10, th.bar_bg, 200)
-        Hal.draw_rounded_border(ex, ey, ew, eh, 10, th.border_dim)
-        draw_text_trans(ex + 22, ey + 14, "Desktop clear - click any app in the dock", th.text_dim, 1)
+        draw_dashboard(w, h, os, th)
     } else if os.ws == 0 {
-        if v0 { draw_term_pane(mut t, p0, os.focus == 0 || !v1, w, h, os, th) }
-        if v1 { draw_sys_pane(p1, os.focus == 1 || !v0, w, h, os, th) }
+        if v0 { draw_term_pane(mut t, p0, os.focus == 0 || !v1, c0, w, h, os, th) }
+        if v1 { draw_sys_pane(p1, os.focus == 1 || !v0, c1, w, h, os, th) }
     } else if os.ws == 1 {
-        if v0 { draw_fm_pane(p0, os.focus == 0 || !v1, os, th) }
-        if v1 { draw_editor_v2_pane(p1, os.focus == 1 || !v0, app, os, th) }
+        if v0 { draw_fm_pane(p0, os.focus == 0 || !v1, c0, os, th) }
+        if v1 { draw_editor_v2_pane(p1, os.focus == 1 || !v0, c1, app, os, th) }
     } else if os.ws == 2 {
-        if v0 { draw_pci_pane(p0, os.focus == 0 || !v1, th) }
-        if v1 { draw_memmap_pane(p1, os.focus == 1 || !v0, th) }
+        if v0 { draw_pci_pane(p0, os.focus == 0 || !v1, c0, th) }
+        if v1 { draw_memmap_pane(p1, os.focus == 1 || !v0, c1, th) }
     } else if os.ws == 3 {
-        if v0 { draw_calc_pane(p0, os.focus == 0 || !v1, c, th) }
-        if v1 { draw_clock_v2_pane(p1, os.focus == 1 || !v0, app, os, th) }
+        if v0 { draw_calc_pane(p0, os.focus == 0 || !v1, c0, c, th) }
+        if v1 { draw_clock_v2_pane(p1, os.focus == 1 || !v0, c1, app, os, th) }
     } else {
         if v0 { draw_web_v5_pane(p0, mut app, mut os, th) }
     }
@@ -3183,7 +3861,7 @@ fn execute_power_item(idx: u32, mut app: AppV2State, mut os: OsState, mut t: Ter
     } else if idx == 2 {
         Hal.fill_rect(0, 0, w, h, th.bg_void)
         let msg_x: u32 = if w > 320 { (w - 312) / 2 } else { 16 }
-        draw_text_trans(msg_x, h / 2, "BloodOS v2.0.0 halted. Safe to power off.", th.accent_hi, 1)
+        draw_text_trans(msg_x, h / 2, "BloodOS v2.2.0 halted. Safe to power off.", th.accent_hi, 1)
         Hal.present()
         Hal.halt()
     } else {
@@ -3330,10 +4008,14 @@ fn show_toast(mut os: OsState, id: u32, w: u32, h: u32, th: Theme) needs { Hal }
     os.toast_id = id
     os.toast_ttl = 3
     notif_push(mut os, toast_text(id))
-    if !any_modal_open(os) && w >= 340 && h >= 120 {
+    let r: Rect = toast_rect(w, h)
+    if !any_modal_open(os) && r.w > 0 {
         draw_toast(w, h, os, th)
-        let by: u32 = if h > 104 { h - 104 } else { h - 62 }
-        Hal.present_rect(w - 314, by, 306, 56)
+        let bx: u32 = if r.x >= 4 { r.x - 4 } else { 0 }
+        let by: u32 = if r.y >= 4 { r.y - 4 } else { 0 }
+        let bw: u32 = if bx + r.w + 14 <= w { r.w + 14 } else { w - bx }
+        let bh: u32 = if by + r.h + 18 <= h { r.h + 18 } else { h - by }
+        Hal.present_rect(bx, by, bw, bh)
     }
 }
 
@@ -3455,7 +4137,7 @@ pub fn blood_kmain() -> u32 {
     provide { Hal } {
         let w: u32 = Hal.fb_width()
         let h: u32 = Hal.fb_height()
-        serial_print("[BloodOS] Starting BloodOS v2.0.0...\n")
+        serial_print("[BloodOS] Starting BloodOS v2.2.0...\n")
 
         let loaded: u32 = Hal.disk_load()
         if loaded == 0 {
@@ -3486,7 +4168,8 @@ pub fn blood_kmain() -> u32 {
             ctx_open: 0, ctx_x: 0, ctx_y: 0,
             power_open: 0, power_sel: 0,
             wp_mode: 0, split_mode: 0,
-            notif_head: 0, notif_count: 0, win_open: 0x1FF
+            notif_head: 0, notif_count: 0, win_open: 0x1FF,
+            hover_dock: 0, hover_dash: 0
         }
         web_navigate_str(mut os, "blood://home")
         let app: AppV2State = app_v2_new()
@@ -3525,12 +4208,28 @@ pub fn blood_kmain() -> u32 {
             if moved != 0 {
                 if os.ctx_open != 0 {
                     draw_context_menu(os, th, false)
-                    Hal.present_rect(os.ctx_x, os.ctx_y, 196, 196)
+                    Hal.present_rect(os.ctx_x, os.ctx_y, CTX_W, CTX_H)
+                } else if os.launcher_open != 0 {
+                    draw_launcher(w, h, os.launcher_sel, th, false)
+                    let lr: Rect = launcher_rect(w, h)
+                    Hal.present_rect(lr.x, lr.y, lr.w, lr.h)
                 } else if !any_modal_open(os) {
-                    let nh: u32 = waybar_hover_at(w, Hal.mouse_x(), Hal.mouse_y())
-                    if nh != os.hover_bar {
+                    let hmx: u32 = Hal.mouse_x()
+                    let hmy: u32 = Hal.mouse_y()
+                    let nh: u32 = waybar_hover_at(w, hmx, hmy)
+                    let ndi: u32 = dock_item_at(w, h, hmx, hmy)
+                    let nd: u32 = if ndi < 9 { ndi + 1 } else { 0 }
+                    let dash_on: bool = !pane_is_visible(os, 0) && !pane_is_visible(os, 1)
+                    let nti: u32 = if dash_on { dash_tile_at(w, h, hmx, hmy) } else { 99 }
+                    let nt: u32 = if nti < 4 { nti + 1 } else { 0 }
+                    if nd != os.hover_dock || nt != os.hover_dash {
                         os.hover_bar = nh
-                        Hal.restore_wallpaper_rect(0, 0, w, 54)
+                        os.hover_dock = nd
+                        os.hover_dash = nt
+                        redraw_all(mut app, mut os, mut t, calc, w, h)
+                    } else if nh != os.hover_bar {
+                        os.hover_bar = nh
+                        restore_bar_bg(w, th)
                         draw_waybar(w, os, th)
                         Hal.present_rect(0, 0, w, 54)
                     } else {
@@ -3544,8 +4243,8 @@ pub fn blood_kmain() -> u32 {
             if rclicked != 0 {
                 let rcx: u32 = Hal.click_x()
                 let rcy: u32 = Hal.click_y()
-                let max_x: u32 = if w > 204 { w - 204 } else { 4 }
-                let max_y: u32 = if h > 204 { h - 204 } else { 4 }
+                let max_x: u32 = if w > CTX_W + 4 { w - CTX_W - 4 } else { 4 }
+                let max_y: u32 = if h > CTX_H + 4 { h - CTX_H - 4 } else { 4 }
                 os.launcher_open = 0
                 os.wifi_open = 0
                 os.power_open = 0
@@ -3560,130 +4259,106 @@ pub fn blood_kmain() -> u32 {
                 let my: u32 = Hal.click_y()
 
                 if os.ctx_open != 0 {
-                    if mx >= os.ctx_x + 6 && mx <= os.ctx_x + 190 && my >= os.ctx_y + 8 && my < os.ctx_y + 8 + 6 * 30 {
-                        let idx: u32 = (my - (os.ctx_y + 8)) / 30
-                        if idx < 6 { execute_context_item(idx, mut app, mut os, mut t, calc, w, h) }
-                    } else {
+                    let ci: u32 = ctx_item_at(os, mx, my)
+                    if ci < 6 {
+                        execute_context_item(ci, mut app, mut os, mut t, calc, w, h)
+                    } else if !rect_hit(rect_new(os.ctx_x, os.ctx_y, CTX_W, CTX_H), mx, my) {
                         os.ctx_open = 0
                         redraw_all(mut app, mut os, mut t, calc, w, h)
                     }
                 } else if os.power_open != 0 {
-                    let pw: u32 = 408
-                    let ph: u32 = 186
-                    let px: u32 = if w > pw { (w - pw) / 2 } else { 16 }
-                    let py: u32 = if h > ph { (h - ph) / 2 } else { 80 }
-                    let bx0: u32 = px + 20
-                    let by0: u32 = py + 104
-                    if my >= by0 && my <= by0 + 40 && mx >= bx0 && mx < bx0 + 4 * 94 {
-                        let idx: u32 = (mx - bx0) / 94
-                        if idx < 4 && (mx - bx0) % 94 <= 86 {
-                            execute_power_item(idx, mut app, mut os, mut t, calc, w, h)
-                        }
-                    } else if mx < px || mx > px + pw || my < py || my > py + ph {
+                    let pm: Rect = power_rect(w, h)
+                    let pi: u32 = power_btn_at(w, h, mx, my)
+                    if pi < 4 {
+                        execute_power_item(pi, mut app, mut os, mut t, calc, w, h)
+                    } else if rect_hit(modal_close_rect(pm), mx, my) || !rect_hit(pm, mx, my) {
                         os.power_open = 0
                         redraw_all(mut app, mut os, mut t, calc, w, h)
                     }
                 } else if os.wifi_open != 0 {
-                    let mw: u32 = 440
-                    let mh: u32 = 396
-                    let mx0: u32 = if w > mw { (w - mw) / 2 } else { 16 }
-                    let my0: u32 = if h > mh { (h - mh) / 2 } else { 54 }
-                    if mx < mx0 || mx > mx0 + mw || my < my0 || my > my0 + mh {
+                    let wm: Rect = wifi_rect(w, h)
+                    if !rect_hit(wm, mx, my) || rect_hit(modal_close_rect(wm), mx, my) {
                         wifi_clear_pass()
                         os.wifi_pass_len = 0
                         os.wifi_open = 0
                         redraw_all(mut app, mut os, mut t, calc, w, h)
-                    } else if mx >= mx0 + mw - 40 && mx <= mx0 + mw - 14 && my >= my0 + 12 && my <= my0 + 36 {
-                        wifi_clear_pass()
-                        os.wifi_pass_len = 0
-                        os.wifi_open = 0
-                        redraw_all(mut app, mut os, mut t, calc, w, h)
-                    } else if mx >= mx0 + mw - 104 && mx <= mx0 + mw - 48 && my >= my0 + 12 && my <= my0 + 36 {
+                    } else if rect_hit(wifi_scan_rect(wm), mx, my) {
                         open_wifi_modal(mut app, mut os, mut t, calc, w, h)
                     } else if os.wifi_open == 1 {
-                        if os.wifi_count > 0 && mx >= mx0 + 16 && mx <= mx0 + mw - 16 && my >= my0 + 58 && my < my0 + 58 + os.wifi_count * 36 {
-                            let idx: u32 = (my - (my0 + 58)) / 36
-                            if idx < os.wifi_count {
-                                os.wifi_sel = idx
-                                wifi_select_ssid(mut os, idx)
+                        let lim: u32 = if os.wifi_count > 8 { 8 } else { os.wifi_count }
+                        for ri in 0..lim {
+                            if os.wifi_open == 1 && rect_hit(wifi_row_rect(wm, ri), mx, my) {
+                                os.wifi_sel = ri
+                                wifi_select_ssid(mut os, ri)
                                 draw_wifi_modal(w, h, os, th, false)
-                                Hal.present_rect(mx0, my0, mw, mh)
+                                Hal.present_rect(wm.x, wm.y, wm.w, wm.h)
                             }
                         }
                     } else if os.wifi_open == 2 {
-                        if my >= my0 + 198 && my <= my0 + 230 {
-                            if mx >= mx0 + 20 && mx <= mx0 + 130 {
-                                wifi_do_connect(mut app, mut os, mut t, calc, w, h)
-                            } else if mx >= mx0 + 142 && mx <= mx0 + 232 {
-                                wifi_clear_pass()
-                                os.wifi_pass_len = 0
-                                os.wifi_open = 1
-                                draw_wifi_modal(w, h, os, th, false)
-                                Hal.present_rect(mx0, my0, mw, mh)
-                            } else if mx >= mx0 + 244 && mx <= mx0 + 334 {
-                                wifi_clear_pass()
-                                os.wifi_pass_len = 0
-                                os.wifi_open = 0
-                                redraw_all(mut app, mut os, mut t, calc, w, h)
-                            }
+                        if rect_hit(wifi_btn_rect(wm, 1), mx, my) {
+                            wifi_do_connect(mut app, mut os, mut t, calc, w, h)
+                        } else if rect_hit(wifi_btn_rect(wm, 0), mx, my) {
+                            wifi_clear_pass()
+                            os.wifi_pass_len = 0
+                            os.wifi_open = 1
+                            draw_wifi_modal(w, h, os, th, false)
+                            Hal.present_rect(wm.x, wm.y, wm.w, wm.h)
                         }
                     }
                 } else if os.launcher_open != 0 {
-                    let lw: u32 = 400
-                    let lh: u32 = 388
-                    let lx: u32 = if w > lw { (w - lw) / 2 } else { 16 }
-                    let ly: u32 = if h > lh { (h - lh) / 2 } else { 54 }
-                    if mx >= lx + 14 && mx <= lx + lw - 14 && my >= ly + 56 && my < ly + 56 + 10 * 32 {
-                        let idx: u32 = (my - (ly + 56)) / 32
-                        if idx < 10 { execute_launcher_item(idx, mut app, mut os, mut t, calc, w, h) }
+                    let li: u32 = launcher_item_at(w, h, mx, my)
+                    if li < 10 {
+                        execute_launcher_item(li, mut app, mut os, mut t, calc, w, h)
                     } else {
+                        // Close [x], backdrop, or any non-row area closes the launcher
                         os.launcher_open = 0
                         redraw_all(mut app, mut os, mut t, calc, w, h)
                     }
                 } else if my >= 8 && my <= 48 {
-                    let bx: u32 = 12
-                    let bw: u32 = if w > 24 { w - 24 } else { 300 }
-                    if mx >= bx + 6 && mx <= bx + 38 {
+                    // Every bar item dispatches through the same rects it is drawn with (bar_item_rect)
+                    let hid: u32 = waybar_hover_at(w, mx, my)
+                    if hid == 6 || hid == 16 {
                         os.launcher_open = 1; os.launcher_sel = 0
                         redraw_all(mut app, mut os, mut t, calc, w, h)
-                    } else if mx >= bx + 42 && mx < bx + 42 + 5 * 68 {
-                        let wi: u32 = (mx - (bx + 42)) / 68
-                        if wi < 5 && wi != os.ws {
+                    } else if hid >= 1 && hid <= 5 {
+                        let wi: u32 = hid - 1
+                        if wi != os.ws {
                             os.ws = wi; os.focus = 0; os.web_url_focus = 0
                             redraw_all(mut app, mut os, mut t, calc, w, h)
                         }
-                    } else if bw > 740 {
-                        let rx: u32 = bx + bw - 8
-                        if mx >= rx - 30 && mx <= rx {
+                    } else if hid == 17 {
+                        os.win_open = os.win_open | win_bit(3, 1)
+                        os.ws = 3; os.focus = 1; os.web_url_focus = 0
+                        redraw_all(mut app, mut os, mut t, calc, w, h)
+                    } else if hid != 0 {
+                        if hid == 12 {
                             os.power_open = 1; os.power_sel = 0
                             redraw_all(mut app, mut os, mut t, calc, w, h)
-                        } else if mx >= rx - 76 && mx <= rx - 34 {
-                            os.locked = 1; redraw_all(mut app, mut os, mut t, calc, w, h)
-                        } else if mx >= rx - 158 && mx <= rx - 80 {
+                        } else if hid == 9 {
                             os.theme_id = (os.theme_id + 1) % 4
                             os.toast_id = 3; os.toast_ttl = 2
                             notif_push(mut os, toast_text(3))
                             redraw_all(mut app, mut os, mut t, calc, w, h)
-                        } else if mx >= rx - 208 && mx <= rx - 162 {
+                        } else if hid == 8 {
                             if os.layout_full == 0 { os.layout_full = 1; os.split_mode = 3 }
                             else { os.layout_full = 0; os.split_mode = 0 }
                             redraw_all(mut app, mut os, mut t, calc, w, h)
-                        } else if mx >= rx - 242 && mx <= rx - 212 {
+                        } else if hid == 7 {
                             Hal.set_keymap(if Hal.get_keymap() != 0 { 0 } else { 1 })
-                            Hal.restore_wallpaper_rect(0, 0, w, 54)
+                            restore_bar_bg(w, th)
                             draw_waybar(w, os, th)
                             Hal.present_rect(0, 0, w, 54)
                             show_toast(mut os, 4, w, h, th)
-                        } else if mx >= rx - 318 && mx <= rx - 246 {
+                        } else if hid == 13 {
                             let cur_v: u32 = Hal.get_volume()
                             let next_v: u32 = if cur_v > 70 { 70 } else if cur_v > 40 { 40 } else if cur_v > 0 { 0 } else { 100 }
                             Hal.set_volume(next_v)
                             if next_v > 0 { Hal.play_tone(440 + next_v * 3, 45) }
-                            Hal.restore_wallpaper_rect(0, 0, w, 54)
+                            restore_bar_bg(w, th)
                             draw_waybar(w, os, th)
                             Hal.present_rect(0, 0, w, 54)
                             show_toast(mut os, if next_v == 0 { 18 } else { 17 }, w, h, th)
-                        } else if mx >= rx - 366 && mx <= rx - 322 {
+                        } else if hid == 14 {
                             open_wifi_modal(mut app, mut os, mut t, calc, w, h)
                         }
                     }
@@ -3703,61 +4378,69 @@ pub fn blood_kmain() -> u32 {
                     os.toast_id = tid; os.toast_ttl = 2
                     notif_push(mut os, toast_text(tid))
                     redraw_all(mut app, mut os, mut t, calc, w, h)
+                } else if !pane_is_visible(os, 0) && !pane_is_visible(os, 1) && dash_tile_at(w, h, mx, my) < 4 {
+                    // Empty-desktop quick-launch tiles (same rects as draw_dashboard)
+                    let tk: u32 = dash_tile_at(w, h, mx, my)
+                    os.hover_dash = 0
+                    if tk == 3 {
+                        open_wifi_modal(mut app, mut os, mut t, calc, w, h)
+                    } else {
+                        let tws: u32 = if tk == 0 { 0 } else if tk == 1 { 1 } else { 4 }
+                        os.win_open = os.win_open | win_bit(tws, 0)
+                        os.ws = tws; os.focus = 0; os.web_url_focus = 0
+                        redraw_all(mut app, mut os, mut t, calc, w, h)
+                    }
                 } else {
                     let p0: Pane = get_pane_win(w, h, os, 0)
                     let p1: Pane = get_pane_win(w, h, os, 1)
                     let v0: bool = pane_is_visible(os, 0)
                     let v1: bool = pane_is_visible(os, 1)
 
-                    // Check titlebar [+] Maximize and [X] Close buttons on visible windows first
+                    // Titlebar [+] Maximize/Restore and [x] Close: hit rects == drawn rects (win_max_rect / win_close_rect)
                     let win_chrome_handled: bool = false
-                    if v0 && p0.w >= 140 && mx >= p0.x && mx <= p0.x + p0.w && my >= p0.y && my <= p0.y + 36 {
-                        if mx >= p0.x + p0.w - 30 && mx <= p0.x + p0.w - 8 {
-                            os.win_open = os.win_open & (0x1FF ^ win_bit(os.ws, 0))
-                            os.web_url_focus = 0
-                            if os.ws < 4 && win_is_open(os, os.ws, 1) { os.focus = 1; os.layout_full = 0; if os.split_mode == 3 { os.split_mode = 0 } }
-                            os.toast_id = 26; os.toast_ttl = 2
-                            redraw_all(mut app, mut os, mut t, calc, w, h)
-                            win_chrome_handled = true
-                        } else if mx >= p0.x + p0.w - 56 && mx <= p0.x + p0.w - 34 && os.ws < 4 && win_is_open(os, os.ws, 1) {
-                            os.focus = 0
-                            if os.layout_full == 0 { os.layout_full = 1; os.split_mode = 3 }
-                            else { os.layout_full = 0; os.split_mode = 0 }
-                            redraw_all(mut app, mut os, mut t, calc, w, h)
-                            win_chrome_handled = true
-                        }
-                    } else if v1 && p1.w >= 140 && mx >= p1.x && mx <= p1.x + p1.w && my >= p1.y && my <= p1.y + 36 {
-                        if mx >= p1.x + p1.w - 30 && mx <= p1.x + p1.w - 8 {
-                            os.win_open = os.win_open & (0x1FF ^ win_bit(os.ws, 1))
-                            if win_is_open(os, os.ws, 0) { os.focus = 0; os.layout_full = 0; if os.split_mode == 3 { os.split_mode = 0 } }
-                            os.toast_id = 26; os.toast_ttl = 2
-                            redraw_all(mut app, mut os, mut t, calc, w, h)
-                            win_chrome_handled = true
-                        } else if mx >= p1.x + p1.w - 56 && mx <= p1.x + p1.w - 34 && win_is_open(os, os.ws, 0) {
-                            os.focus = 1
-                            if os.layout_full == 0 { os.layout_full = 1; os.split_mode = 3 }
-                            else { os.layout_full = 0; os.split_mode = 0 }
-                            redraw_all(mut app, mut os, mut t, calc, w, h)
-                            win_chrome_handled = true
-                        }
+                    if v0 && rect_hit(win_close_rect(p0), mx, my) {
+                        os.win_open = os.win_open & (0x1FF ^ win_bit(os.ws, 0))
+                        os.web_url_focus = 0
+                        if os.ws < 4 && win_is_open(os, os.ws, 1) { os.focus = 1; os.layout_full = 0; if os.split_mode == 3 { os.split_mode = 0 } }
+                        os.toast_id = 26; os.toast_ttl = 2
+                        redraw_all(mut app, mut os, mut t, calc, w, h)
+                        win_chrome_handled = true
+                    } else if v0 && rect_hit(win_max_rect(p0, chrome_ctl(os, 0)), mx, my) {
+                        os.focus = 0
+                        if os.layout_full == 0 { os.layout_full = 1; os.split_mode = 3 }
+                        else { os.layout_full = 0; os.split_mode = 0 }
+                        redraw_all(mut app, mut os, mut t, calc, w, h)
+                        win_chrome_handled = true
+                    } else if v1 && rect_hit(win_close_rect(p1), mx, my) {
+                        os.win_open = os.win_open & (0x1FF ^ win_bit(os.ws, 1))
+                        if win_is_open(os, os.ws, 0) { os.focus = 0; os.layout_full = 0; if os.split_mode == 3 { os.split_mode = 0 } }
+                        os.toast_id = 26; os.toast_ttl = 2
+                        redraw_all(mut app, mut os, mut t, calc, w, h)
+                        win_chrome_handled = true
+                    } else if v1 && rect_hit(win_max_rect(p1, chrome_ctl(os, 1)), mx, my) {
+                        os.focus = 1
+                        if os.layout_full == 0 { os.layout_full = 1; os.split_mode = 3 }
+                        else { os.layout_full = 0; os.split_mode = 0 }
+                        redraw_all(mut app, mut os, mut t, calc, w, h)
+                        win_chrome_handled = true
                     }
 
                     if !win_chrome_handled && v0 && v1 && os.ws != 4 {
                         if mx >= p0.x && mx <= p0.x + p0.w && my >= p0.y && my <= p0.y + p0.h && os.focus != 0 {
-                            os.focus = 0; redraw_focus_borders(os, w, h)
+                            os.focus = 0; redraw_all(mut app, mut os, mut t, calc, w, h)
                         } else if mx >= p1.x && mx <= p1.x + p1.w && my >= p1.y && my <= p1.y + p1.h && os.focus != 1 {
-                            os.focus = 1; redraw_focus_borders(os, w, h)
+                            os.focus = 1; redraw_all(mut app, mut os, mut t, calc, w, h)
                         }
                     }
 
                     // File Manager clicks (Workspace 1 left)
                     if !win_chrome_handled && os.ws == 1 && v0 {
-                        if my >= p0.cy && my <= p0.cy + 26 {
-                            if mx >= p0.cx && mx <= p0.cx + 66 {
+                        if rect_hit(fm_btn_rect(p0, 0), mx, my) || rect_hit(fm_btn_rect(p0, 1), mx, my) || rect_hit(fm_btn_rect(p0, 2), mx, my) {
+                            if rect_hit(fm_btn_rect(p0, 0), mx, my) {
                                 let nid: u32 = create_numbered_file(mut os)
                                 if nid < FS_MAX_FILES { os.active_file = nid; os.ed_cursor = 0; os.ed_scroll = 0; app.ed_find_open = 0; app.ed_find_cur = 0xFFFFFFFF; os.focus = 1; os.disk_msg = 0; os.toast_id = 7; os.toast_ttl = 2 }
                                 redraw_all(mut app, mut os, mut t, calc, w, h)
-                            } else if mx >= p0.cx + 72 && mx <= p0.cx + 118 {
+                            } else if rect_hit(fm_btn_rect(p0, 1), mx, my) {
                                 if os.active_file < FS_MAX_FILES {
                                     fs_delete(os.active_file)
                                     os.active_file = fs_first_used()
@@ -3768,7 +4451,7 @@ pub fn blood_kmain() -> u32 {
                                     os.toast_id = 8; os.toast_ttl = 2
                                     redraw_all(mut app, mut os, mut t, calc, w, h)
                                 }
-                            } else if mx >= p0.cx + 124 && mx <= p0.cx + 178 {
+                            } else if rect_hit(fm_btn_rect(p0, 2), mx, my) {
                                 os.disk_msg = if Hal.disk_save(os.theme_id) != 0 { 1 } else { 2 }
                                 draw_fm_body(p0, os, th)
                                 Hal.present_rect(p0.cx, p0.cy, p0.cw, p0.ch)
@@ -3778,9 +4461,12 @@ pub fn blood_kmain() -> u32 {
                                 }
                                 show_toast(mut os, os.disk_msg, w, h, th)
                             }
-                        } else if mx >= p0.cx && mx <= p0.cx + p0.cw && my >= p0.cy + 36 && my < p0.cy + p0.ch {
-                            let vis_rows: u32 = if p0.ch > 46 { (p0.ch - 46) / 28 } else { 6 }
-                            let row_clicked: u32 = (my - (p0.cy + 36)) / 28
+                        } else {
+                            let vis_rows: u32 = fm_vis_rows(p0)
+                            let row_clicked: u32 = 99
+                            for rr in 0..vis_rows {
+                                if rect_hit(fm_row_rect(p0, rr), mx, my) { row_clicked = rr }
+                            }
                             if row_clicked < vis_rows {
                                 let seen: u32 = 0
                                 for id in 0..FS_MAX_FILES {
@@ -3827,22 +4513,12 @@ pub fn blood_kmain() -> u32 {
 
                     // Calculator clicks (Workspace 3 left)
                     if !win_chrome_handled && os.ws == 3 && v0 {
-                        let cw: u32 = 296
-                        let bx: u32 = if p0.cw > cw { p0.cx + (p0.cw - cw) / 2 } else { p0.cx }
-                        let ky: u32 = p0.cy + 78
-                        if mx >= bx && mx < bx + 300 && my >= ky && my < ky + 208 {
-                            let col: u32 = (mx - bx) / 75
-                            let row: u32 = (my - ky) / 52
-                            if col < 4 && row < 4 {
-                                let idx: u32 = row * 4 + col
-                                let ch: u32 = if idx == 0 { 55 } else if idx == 1 { 56 } else if idx == 2 { 57 } else if idx == 3 { 47 }
-                                    else if idx == 4 { 52 } else if idx == 5 { 53 } else if idx == 6 { 54 } else if idx == 7 { 42 }
-                                    else if idx == 8 { 49 } else if idx == 9 { 50 } else if idx == 10 { 51 } else if idx == 11 { 45 }
-                                    else if idx == 12 { 67 } else if idx == 13 { 48 } else if idx == 14 { 61 } else { 43 }
-                                calc_input(mut calc, ch)
-                                draw_calc_body(p0, calc, th)
-                                Hal.present_rect(p0.cx, p0.cy, p0.cw, p0.ch)
-                            }
+                        // Same rects as draw_calc_body (calc_key_rect), gaps between keys never hit
+                        let kidx: u32 = calc_key_at(p0, mx, my)
+                        if kidx < 16 {
+                            calc_input(mut calc, calc_key_char(kidx))
+                            draw_calc_body(p0, calc, th)
+                            Hal.present_rect(p0.cx, p0.cy, p0.cw, p0.ch)
                         }
                     }
 
@@ -3851,7 +4527,7 @@ pub fn blood_kmain() -> u32 {
                         let act: u32 = clock_v2_handle_click(mx, my, p1, mut app, mut os)
                         let is_brt: bool = (app.pending_toast == 5)
                         if act == V2_ACT_REDRAW_BAR_PANE {
-                            Hal.restore_wallpaper_rect(0, 0, w, 54)
+                            restore_bar_bg(w, th)
                             draw_waybar(w, os, th)
                             Hal.present_rect(0, 0, w, 54)
                             draw_clock_v2_body(p1, app, os, th)
@@ -3870,8 +4546,10 @@ pub fn blood_kmain() -> u32 {
                         if act == V2_ACT_REDRAW_ALL {
                             redraw_all(mut app, mut os, mut t, calc, w, h)
                         } else if act == V2_ACT_REDRAW_PANE {
+                            draw_pane_chrome_only(p0, "BloodWeb", "", true, 0, th)
+                            draw_chrome_url_host(p0, "BloodWeb", os, th)
                             draw_web_v5_body(p0, mut app, mut os, th)
-                            Hal.present_rect(p0.cx, p0.cy, p0.cw, p0.ch)
+                            Hal.present_rect(p0.x, p0.y, p0.w, p0.h)
                         }
                         flush_v2_toast(mut app, mut os, w, h, th)
                     }
@@ -3887,10 +4565,11 @@ pub fn blood_kmain() -> u32 {
                         take_screenshot(mut os, w, h, th)
                     }
                 } else if os.power_open != 0 {
-                    let pw: u32 = 408
-                    let ph: u32 = 186
-                    let px: u32 = if w > pw { (w - pw) / 2 } else { 16 }
-                    let py: u32 = if h > ph { (h - ph) / 2 } else { 80 }
+                    let pm: Rect = power_rect(w, h)
+                    let px: u32 = pm.x
+                    let py: u32 = pm.y
+                    let pw: u32 = pm.w
+                    let ph: u32 = pm.h
                     if key == 27 || key == KEY_F10 {
                         os.power_open = 0; redraw_all(mut app, mut os, mut t, calc, w, h)
                     } else if key == KEY_LEFT || key == KEY_UP {
@@ -3905,10 +4584,11 @@ pub fn blood_kmain() -> u32 {
                         execute_power_item(os.power_sel, mut app, mut os, mut t, calc, w, h)
                     }
                 } else if os.wifi_open != 0 {
-                    let mw: u32 = 440
-                    let mh: u32 = 396
-                    let mx0: u32 = if w > mw { (w - mw) / 2 } else { 16 }
-                    let my0: u32 = if h > mh { (h - mh) / 2 } else { 54 }
+                    let wm: Rect = wifi_rect(w, h)
+                    let mx0: u32 = wm.x
+                    let my0: u32 = wm.y
+                    let mw: u32 = wm.w
+                    let mh: u32 = wm.h
                     if os.wifi_open == 1 {
                         if key == 27 {
                             wifi_clear_pass(); os.wifi_pass_len = 0; os.wifi_open = 0
@@ -3958,10 +4638,11 @@ pub fn blood_kmain() -> u32 {
                         }
                     }
                 } else if os.launcher_open != 0 {
-                    let lw: u32 = 400
-                    let lh: u32 = 388
-                    let lx: u32 = if w > lw { (w - lw) / 2 } else { 16 }
-                    let ly: u32 = if h > lh { (h - lh) / 2 } else { 54 }
+                    let lm: Rect = launcher_rect(w, h)
+                    let lx: u32 = lm.x
+                    let ly: u32 = lm.y
+                    let lw: u32 = lm.w
+                    let lh: u32 = lm.h
                     if key == 27 || key == KEY_F8 {
                         os.launcher_open = 0; redraw_all(mut app, mut os, mut t, calc, w, h)
                     } else if key == KEY_UP {
@@ -4001,7 +4682,7 @@ pub fn blood_kmain() -> u32 {
                 } else if key == KEY_F9 {
                     if os.ws != 4 && win_is_open(os, os.ws, 0) && win_is_open(os, os.ws, 1) {
                         os.focus = if os.focus == 0 { 1 } else { 0 }
-                        if os.layout_full == 0 { redraw_focus_borders(os, w, h) } else { redraw_all(mut app, mut os, mut t, calc, w, h) }
+                        redraw_all(mut app, mut os, mut t, calc, w, h)
                     }
                 } else if key == KEY_CTRL_S {
                     if os.ws == 4 {
@@ -4046,7 +4727,7 @@ pub fn blood_kmain() -> u32 {
                         if t.cmd_len == 0 {
                             // no-op
                         } else if cmd_eq(sp, "help") {
-                            term_println(mut t, p0, "BloodOS v2.0.0 Shell Commands:", th.accent_hi, th)
+                            term_println(mut t, p0, "BloodOS v2.2.0 Shell Commands:", th.accent_hi, th)
                             term_println(mut t, p0, "  wifi | synth | wp | split | theme | lock | reboot | halt", th.text_main, th)
                             term_println(mut t, p0, "  set | add | sub | repeat | vars | echo | run <f> | task <txt>", th.text_main, th)
                             term_println(mut t, p0, "  ls | cat | wc | stat | head | tail | grep | find | touch | rm", th.text_main, th)
@@ -4261,7 +4942,7 @@ pub fn blood_kmain() -> u32 {
                                 } else {
                                     let enc: u32 = if neg { 12 - mag } else { 12 + mag }
                                     Hal.set_tz(enc)
-                                    Hal.restore_wallpaper_rect(0, 0, w, 54)
+                                    restore_bar_bg(w, th)
                                     draw_waybar(w, os, th)
                                     Hal.present_rect(0, 0, w, 54)
                                     term_println(mut t, p0, "Timezone updated (run 'save' to persist).", th.ok_col, th)
@@ -4540,7 +5221,7 @@ pub fn blood_kmain() -> u32 {
                         } else if cmd_eq(sp, "keymap") {
                             Hal.set_keymap(if Hal.get_keymap() != 0 { 0 } else { 1 })
                             term_println(mut t, p0, if Hal.get_keymap() != 0 { "Keymap: DE (German QWERTZ)" } else { "Keymap: US (QWERTY)" }, th.ok_col, th)
-                            Hal.restore_wallpaper_rect(0, 0, w, 54)
+                            restore_bar_bg(w, th)
                             draw_waybar(w, os, th)
                             Hal.present_rect(0, 0, w, 54)
                         } else if cmd_eq(sp, "ls") {
@@ -4640,7 +5321,7 @@ pub fn blood_kmain() -> u32 {
                         } else if cmd_eq(sp, "neofetch") || cmd_eq(sp, "info") {
                             term_neofetch(mut t, p0, w, h, os, th)
                         } else if cmd_eq(sp, "uname") {
-                            term_println(mut t, p0, if Hal.net_is_wifi() != 0 { "BloodOS 2.0.0 x86_64 Blood-0.0.28 Wi-Fi+HTTPS+BloodWeb" } else { "BloodOS 2.0.0 x86_64 Blood-0.0.28 Bare-Metal AHCI+BloodWeb" }, th.text_main, th)
+                            term_println(mut t, p0, if Hal.net_is_wifi() != 0 { "BloodOS 2.2.0 x86_64 Blood-0.0.28 Wi-Fi+HTTPS+BloodWeb" } else { "BloodOS 2.2.0 x86_64 Blood-0.0.28 Bare-Metal AHCI+BloodWeb" }, th.text_main, th)
                         } else if cmd_eq(sp, "uptime") {
                             term_print(mut t, p0, "up ", th.text_dim, th)
                             term_print_u64(mut t, p0, os.uptime_sec.to_u64(), th.ok_col, th)
@@ -4682,12 +5363,10 @@ pub fn blood_kmain() -> u32 {
                             Hal.present_rect(p0.x, p0.y, p0.w, p0.h)
                             if pane_is_visible(os, 1) {
                                 let p1: Pane = get_pane_win(w, h, os, 1)
-                                let c3y: u32 = p1.cy + 148 + sys_spark_h(p1) + 12
-                                if p1.cy + p1.ch >= c3y + 150 {
-                                    let card_h: u32 = p1.cy + p1.ch - c3y - 6
-                                    let ch_c: u32 = if card_h > 200 { 200 } else { card_h }
+                                let sh: u32 = sys_store_h(p1)
+                                if sh > 0 {
                                     draw_sys_storage_card(p1, th)
-                                    Hal.present_rect(p1.cx, c3y, p1.cw, ch_c)
+                                    Hal.present_rect(p1.cx, sys_store_y(p1), p1.cw, sh)
                                 }
                             }
                         }
@@ -4803,8 +5482,10 @@ pub fn blood_kmain() -> u32 {
                     if act == V2_ACT_REDRAW_ALL {
                         redraw_all(mut app, mut os, mut t, calc, w, h)
                     } else if act == V2_ACT_REDRAW_PANE {
+                        draw_pane_chrome_only(p0, "BloodWeb", "", true, 0, th)
+                        draw_chrome_url_host(p0, "BloodWeb", os, th)
                         draw_web_v5_body(p0, mut app, mut os, th)
-                        Hal.present_rect(p0.cx, p0.cy, p0.cw, p0.ch)
+                        Hal.present_rect(p0.x, p0.y, p0.w, p0.h)
                     }
                     flush_v2_toast(mut app, mut os, w, h, th)
                 } else if os.ws == 3 && (os.focus == 0 || !win_is_open(os, 3, 1)) && pane_is_visible(os, 0) {
@@ -4845,17 +5526,24 @@ pub fn blood_kmain() -> u32 {
                     }
                 }
                 if !toast_expired && !any_modal_open(os) {
-                    Hal.restore_wallpaper_rect(0, 0, w, 54)
-                    draw_waybar(w, os, th)
-                    Hal.present_rect(0, 0, w, 54)
-                    if os.ws == 0 && pane_is_visible(os, 1) {
-                        let p1: Pane = get_pane_win(w, h, os, 1)
-                        draw_sys_sparkline(p1, os, th)
-                        Hal.present_rect(p1.cx, p1.cy + 148, p1.cw, sys_spark_h(p1))
-                    } else if os.ws == 3 && pane_is_visible(os, 1) {
-                        let p1: Pane = get_pane_win(w, h, os, 1)
-                        draw_clock_v2_body(p1, app, os, th)
-                        Hal.present_rect(p1.cx, p1.cy, p1.cw, p1.ch)
+                    if !pane_is_visible(os, 0) && !pane_is_visible(os, 1) {
+                        redraw_all(mut app, mut os, mut t, calc, w, h)
+                    } else {
+                        restore_bar_bg(w, th)
+                        draw_waybar(w, os, th)
+                        Hal.present_rect(0, 0, w, 54)
+                        if os.ws == 0 && pane_is_visible(os, 1) {
+                            let p1: Pane = get_pane_win(w, h, os, 1)
+                            let ph: u32 = sys_perf_h(p1)
+                            if ph > 0 {
+                                draw_sys_perf_card(p1, os, th)
+                                Hal.present_rect(p1.cx, sys_perf_y(p1), p1.cw, ph)
+                            }
+                        } else if os.ws == 3 && pane_is_visible(os, 1) {
+                            let p1: Pane = get_pane_win(w, h, os, 1)
+                            draw_clock_v2_body(p1, app, os, th)
+                            Hal.present_rect(p1.cx, p1.cy, p1.cw, p1.ch)
+                        }
                     }
                 }
                 flush_v2_toast(mut app, mut os, w, h, th)
