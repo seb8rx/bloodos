@@ -1,0 +1,2471 @@
+namespace bloodos
+
+// ============================================================================
+// BloodOS v2.0 Applications Module (kernel/v2_apps.blood)
+// Zero-heap, trap-safe sibling module in `namespace bloodos`.
+//
+// Reserved g_scratch_mem[262144] layout for blood-apps: [210500..217999]
+//   [210500..214595]  ED_UNDO_BUF    (4096 B) - Editor v2 Undo/Redo snapshot
+//   [215000..215031]  ED_FIND_BUF    (  32 B) - Editor v2 Find query
+//   [216000..216383]  WEB_TABS_BASE  ( 384 B) - BloodWeb v5 3 tabs x 128 B
+//   [216512..216639]  BS_LINE_TMP    ( 128 B) - BloodScript v2 line scratch
+//   [216640..216703]  BS_VAL_TMP     (  64 B) - BloodScript v2 int format tmp
+//   [217000..217511]  BS_VARS_BASE   ( 512 B) - BloodScript v2 8 vars x 64 B
+//
+// Disjoint from:
+//   [0..208191]       Existing BloodOS v1.3.0 kernel/lib.blood buffers
+//   [210000..210255]  blood-shell Wi-Fi SSID/PASS buffers
+//   [218000..219023]  blood-shell Notification ring
+// ============================================================================
+
+// Scratch memory constants (strictly inside [210500..217999])
+const ED_UNDO_BUF: u32    = 210500
+const ED_UNDO_CAP: u32    = 4096
+const ED_FIND_BUF: u32    = 215000
+const ED_FIND_MAX: u32    = 32
+
+const WEB_TABS_BASE: u32  = 216000
+const WEB_TABS_MAX: u32   = 3
+const WEB_TAB_STRIDE: u32 = 128
+
+const BS_LINE_TMP: u32    = 216512
+const BS_LINE_CAP: u32    = 128
+const BS_VAL_TMP: u32     = 216640
+const BS_VARS_BASE: u32   = 217000
+const BS_VAR_SLOTS: u32   = 8
+const BS_VAR_STRIDE: u32  = 64
+const BS_VAR_NAME_MAX: u32 = 16
+const BS_VAR_VAL_MAX: u32  = 44
+const BS_REPEAT_MAX: u32   = 16
+const BS_INT_LIMIT: i64    = 999999999999
+
+// v2.0 Keycode mirrors (prefixed to avoid duplicate const with blood-shell)
+const V2_KEY_CTRL_Z: u32  = 152
+const V2_KEY_CTRL_Y: u32  = 153
+const V2_KEY_CTRL_T: u32  = 154
+const V2_KEY_CTRL_W: u32  = 155
+
+// Return action codes from v2 input handlers
+const V2_ACT_NONE: u32      = 0
+const V2_ACT_REDRAW_PANE: u32 = 1
+const V2_ACT_REDRAW_ALL: u32  = 2
+const V2_ACT_REDRAW_FM_ED: u32 = 3
+const V2_ACT_REDRAW_BAR_PANE: u32 = 4
+
+// Toast IDs reserved for v2 apps (30..40, disjoint from blood-shell 1..25)
+const V2_TOAST_UNDO: u32        = 30
+const V2_TOAST_REDO: u32        = 31
+const V2_TOAST_PAGE_SAVED: u32  = 32
+const V2_TOAST_PAGE_RAM: u32    = 33
+const V2_TOAST_FS_FULL: u32     = 34
+const V2_TOAST_POMO_DONE: u32   = 35
+const V2_TOAST_TASK_SAVED: u32  = 36
+const V2_TOAST_READER_TOG: u32  = 37
+const V2_TOAST_TAB_NEW: u32     = 38
+const V2_TOAST_TAB_MAX: u32     = 39
+const V2_TOAST_RUN_SCRIPT: u32  = 40
+
+// Pomodoro duration: 25 minutes = 1500 seconds
+const POMO_DEFAULT_SECS: u32 = 1500
+
+struct AppV2State {
+    // Code Editor v2 state
+    ed_undo_fid: u32
+    ed_undo_len: u32
+    ed_undo_cursor: u32
+    ed_undo_state: u32     // 0=none, 1=undo ready, 2=redo ready
+    ed_undo_dirty: u32     // 0=clean since snapshot, 1=edited since snapshot
+    ed_find_open: u32      // 0=closed, 1=open
+    ed_find_len: u32       // 0..32
+    ed_find_hits: u32
+    ed_find_cur: u32       // byte offset of current match or 0xFFFFFFFF
+
+    // BloodWeb v5 state
+    web_tab_cur: u32       // 0..2 active tab index
+    web_tab_count: u32     // 1..3 open tabs
+    web_tabs_inited: u32   // 0=not initialized, 1=initialized
+    web_reader_mode: u32   // 0=normal, 1=Reader Mode
+
+    // Workspace 4: Pomodoro + Quick Tasks state
+    pomo_mode: u32         // 0=Stopwatch, 1=Pomodoro countdown
+    pomo_secs: u32         // remaining seconds (0..1500)
+    pomo_running: u32      // 0=paused, 1=running
+    pomo_done_flash: u32   // seconds remaining for completion banner
+    tasks_scroll: u32      // top visible task index
+
+    // Shared notification feedback for caller
+    pending_toast: u32     // 0=none, 1..12=core toast, 30..40=v2 app toast
+}
+
+fn app_v2_new() -> AppV2State {
+    AppV2State {
+        ed_undo_fid: 99, ed_undo_len: 0, ed_undo_cursor: 0,
+        ed_undo_state: 0, ed_undo_dirty: 0,
+        ed_find_open: 0, ed_find_len: 0, ed_find_hits: 0, ed_find_cur: 0xFFFFFFFF,
+        web_tab_cur: 0, web_tab_count: 1, web_tabs_inited: 0, web_reader_mode: 0,
+        pomo_mode: 0, pomo_secs: POMO_DEFAULT_SECS, pomo_running: 0, pomo_done_flash: 0,
+        tasks_scroll: 0,
+        pending_toast: 0
+    }
+}
+
+fn app_v2_init(mut app: AppV2State, os: OsState) needs { Hal } {
+    bs_vars_clear()
+    web_v5_tabs_init(mut app, os)
+    let _ = tasks_v2_ensure_file()
+}
+
+fn v2_toast_text(id: u32) -> str {
+    if id == V2_TOAST_UNDO { "Editor: Undo restored" }
+    else if id == V2_TOAST_REDO { "Editor: Redo restored" }
+    else if id == V2_TOAST_PAGE_SAVED { "Saved page to saved.html" }
+    else if id == V2_TOAST_PAGE_RAM { "Saved saved.html (RAM-only)" }
+    else if id == V2_TOAST_FS_FULL { "BloodFS full (save failed)" }
+    else if id == V2_TOAST_POMO_DONE { "Pomodoro done! Take a break" }
+    else if id == V2_TOAST_TASK_SAVED { "Task toggled in tasks.txt" }
+    else if id == V2_TOAST_READER_TOG { "Reader Mode toggled" }
+    else if id == V2_TOAST_TAB_NEW { "Opened new browser tab" }
+    else if id == V2_TOAST_TAB_MAX { "Max 3 browser tabs open" }
+    else if id == V2_TOAST_RUN_SCRIPT { "Executed script in Terminal" }
+    else { "" }
+}
+
+// Audio chime wrapper: uses Hal.play_tone to honor volume & ALSA synth
+fn v2_play_chime_note(freq_hz: u32, ms: u32) needs { Hal } {
+    Hal.play_tone(freq_hz, ms)
+}
+
+fn v2_play_pomo_chime() needs { Hal } {
+    v2_play_chime_note(523, 95)
+    Hal.delay_ms(30)
+    v2_play_chime_note(659, 95)
+    Hal.delay_ms(30)
+    v2_play_chime_note(784, 95)
+    Hal.delay_ms(30)
+    v2_play_chime_note(1047, 180)
+}
+
+// ============================================================================
+// 1. BloodScript v2 Engine (Variables, Integer Math, Repeat <= 16)
+//    Storage: BS_VARS_BASE = 217000 (8 slots x 64 bytes)
+//    Slot layout:
+//      +0       used (0/1)
+//      +1       name_len (1..16)
+//      +2       val_len (0..44)
+//      +3       reserved (0)
+//      +4..19   name bytes
+//      +20..63  value bytes
+// ============================================================================
+
+fn bs_vars_clear() needs { Hal } {
+    for s in 0..BS_VAR_SLOTS {
+        let base: u32 = BS_VARS_BASE + s * BS_VAR_STRIDE
+        Hal.mem_write(base + 0, 0)
+        Hal.mem_write(base + 1, 0)
+        Hal.mem_write(base + 2, 0)
+        Hal.mem_write(base + 3, 0)
+    }
+}
+
+fn bs_buf_word_eq(buf: u32, start: u32, wlen: u32, target: str) -> bool needs { Hal } {
+    if wlen != target.len().to_u32() { return false }
+    for i in 0..wlen {
+        if Hal.mem_read(buf + start + i) != target.byte(i.to_u64()).to_u32() { return false }
+    }
+    true
+}
+
+fn bs_var_find(buf: u32, start: u32, nlen: u32) -> u32 needs { Hal } {
+    if nlen == 0 { return BS_VAR_SLOTS }
+    let clen: u32 = if nlen > BS_VAR_NAME_MAX { BS_VAR_NAME_MAX } else { nlen }
+    for s in 0..BS_VAR_SLOTS {
+        let base: u32 = BS_VARS_BASE + s * BS_VAR_STRIDE
+        if Hal.mem_read(base) != 0 && Hal.mem_read(base + 1) == clen {
+            let ok: bool = true
+            for i in 0..clen {
+                if Hal.mem_read(base + 4 + i) != Hal.mem_read(buf + start + i) { ok = false }
+            }
+            if ok { return s }
+        }
+    }
+    BS_VAR_SLOTS
+}
+
+fn bs_var_set(nbuf: u32, ns: u32, nl: u32, vbuf: u32, vs: u32, vl: u32) -> bool needs { Hal } {
+    if nl == 0 { return false }
+    let cnl: u32 = if nl > BS_VAR_NAME_MAX { BS_VAR_NAME_MAX } else { nl }
+    let cvl: u32 = if vl > BS_VAR_VAL_MAX { BS_VAR_VAL_MAX } else { vl }
+    let slot: u32 = bs_var_find(nbuf, ns, cnl)
+    if slot >= BS_VAR_SLOTS {
+        for s in 0..BS_VAR_SLOTS {
+            if Hal.mem_read(BS_VARS_BASE + s * BS_VAR_STRIDE) == 0 {
+                slot = s
+                break
+            }
+        }
+    }
+    if slot >= BS_VAR_SLOTS { return false }
+    let base: u32 = BS_VARS_BASE + slot * BS_VAR_STRIDE
+    Hal.mem_write(base + 0, 1)
+    Hal.mem_write(base + 1, cnl)
+    Hal.mem_write(base + 2, cvl)
+    Hal.mem_write(base + 3, 0)
+    for i in 0..cnl {
+        Hal.mem_write(base + 4 + i, Hal.mem_read(nbuf + ns + i))
+    }
+    for i in 0..cvl {
+        Hal.mem_write(base + 20 + i, Hal.mem_read(vbuf + vs + i))
+    }
+    true
+}
+
+fn bs_parse_i64_ok(buf: u32, start: u32, end: u32) -> bool needs { Hal } {
+    if start >= end { return false }
+    let idx: u32 = start
+    let first: u32 = Hal.mem_read(buf + idx)
+    if first == 45 || first == 43 { idx += 1 }
+    if idx >= end { return false }
+    let digits: u32 = 0
+    while (idx < end) {
+        let c: u32 = Hal.mem_read(buf + idx)
+        if c < 48 || c > 57 { return false }
+        digits += 1
+        idx += 1
+    }
+    digits > 0 && digits <= 12
+}
+
+fn bs_parse_i64(buf: u32, start: u32, end: u32) -> i64 needs { Hal } {
+    if start >= end { return 0 }
+    let idx: u32 = start
+    let neg: bool = false
+    let first: u32 = Hal.mem_read(buf + idx)
+    if first == 45 { neg = true; idx += 1 }
+    else if first == 43 { idx += 1 }
+    let acc: i64 = 0
+    while (idx < end) {
+        let c: u32 = Hal.mem_read(buf + idx)
+        if c >= 48 && c <= 57 {
+            let d: i64 = (c - 48).to_u64().to_i64()
+            if acc <= BS_INT_LIMIT / 10 {
+                let nxt: i64 = acc * 10 + d
+                acc = if nxt > BS_INT_LIMIT { BS_INT_LIMIT } else { nxt }
+            }
+        }
+        idx += 1
+    }
+    if neg { 0 - acc } else { acc }
+}
+
+fn bs_clamp_i64(v: i64) -> i64 {
+    if v > BS_INT_LIMIT { BS_INT_LIMIT }
+    else if v < (0 - BS_INT_LIMIT) { 0 - BS_INT_LIMIT }
+    else { v }
+}
+
+fn bs_var_write_i64(slot: u32, raw_val: i64) needs { Hal } {
+    if slot >= BS_VAR_SLOTS { return }
+    let val: i64 = bs_clamp_i64(raw_val)
+    let out_l: u32 = 0
+    let mag: u64 = 0
+    if val < 0 {
+        Hal.mem_write(BS_VAL_TMP + out_l, 45) // '-'
+        out_l += 1
+        mag = (0 - val).to_u64()
+    } else {
+        mag = val.to_u64()
+    }
+    if mag == 0 {
+        Hal.mem_write(BS_VAL_TMP + out_l, 48)
+        out_l += 1
+    } else {
+        let div: u64 = 1
+        while (mag / div >= 10) { div *= 10 }
+        let rem: u64 = mag
+        while (div > 0 && out_l < BS_VAR_VAL_MAX) {
+            Hal.mem_write(BS_VAL_TMP + out_l, 48 + (rem / div).to_u32())
+            out_l += 1
+            rem = rem % div
+            div /= 10
+        }
+    }
+    let base: u32 = BS_VARS_BASE + slot * BS_VAR_STRIDE
+    Hal.mem_write(base + 2, out_l)
+    for i in 0..out_l {
+        Hal.mem_write(base + 20 + i, Hal.mem_read(BS_VAL_TMP + i))
+    }
+}
+
+// Resolve either a literal integer or a `$var` reference to (ok, value)
+fn bs_resolve_i64_ok(buf: u32, start: u32, end: u32) -> bool needs { Hal } {
+    if start >= end { return false }
+    if Hal.mem_read(buf + start) == 36 && start + 1 < end { // '$var'
+        let slot: u32 = bs_var_find(buf, start + 1, end - (start + 1))
+        if slot >= BS_VAR_SLOTS { return false }
+        let base: u32 = BS_VARS_BASE + slot * BS_VAR_STRIDE
+        let raw_vl: u32 = Hal.mem_read(base + 2)
+        let vl: u32 = if raw_vl > BS_VAR_VAL_MAX { BS_VAR_VAL_MAX } else { raw_vl }
+        return bs_parse_i64_ok(base + 20, 0, vl)
+    }
+    bs_parse_i64_ok(buf, start, end)
+}
+
+fn bs_resolve_i64(buf: u32, start: u32, end: u32) -> i64 needs { Hal } {
+    if start >= end { return 0 }
+    if Hal.mem_read(buf + start) == 36 && start + 1 < end {
+        let slot: u32 = bs_var_find(buf, start + 1, end - (start + 1))
+        if slot >= BS_VAR_SLOTS { return 0 }
+        let base: u32 = BS_VARS_BASE + slot * BS_VAR_STRIDE
+        let raw_vl: u32 = Hal.mem_read(base + 2)
+        let vl: u32 = if raw_vl > BS_VAR_VAL_MAX { BS_VAR_VAL_MAX } else { raw_vl }
+        return bs_parse_i64(base + 20, 0, vl)
+    }
+    bs_parse_i64(buf, start, end)
+}
+
+fn bs_v2_echo_expanded(buf: u32, start: u32, end: u32, mut t: TermState, p0: Pane, th: Theme) needs { Hal } {
+    let i: u32 = start
+    while (i < end) {
+        let ch: u32 = Hal.mem_read(buf + i)
+        if ch == 36 && i + 1 < end && is_ident_char(Hal.mem_read(buf + i + 1)) {
+            let ve: u32 = i + 1
+            while (ve < end && is_ident_char(Hal.mem_read(buf + ve))) { ve += 1 }
+            let nlen: u32 = ve - (i + 1)
+            let slot: u32 = bs_var_find(buf, i + 1, nlen)
+            if slot < BS_VAR_SLOTS {
+                let base: u32 = BS_VARS_BASE + slot * BS_VAR_STRIDE
+                let raw_vl: u32 = Hal.mem_read(base + 2)
+                let vl: u32 = if raw_vl > BS_VAR_VAL_MAX { BS_VAR_VAL_MAX } else { raw_vl }
+                for k in 0..vl {
+                    term_putc(mut t, p0, Hal.mem_read(base + 20 + k), th.text_main, th)
+                }
+            }
+            i = ve
+        } else {
+            term_putc(mut t, p0, ch, th.text_main, th)
+            i += 1
+        }
+    }
+    term_newline(mut t, p0, th)
+}
+
+fn bs_v2_exec_line(buf: u32, raw_s: u32, raw_e: u32, depth: u32, mut t: TermState, p0: Pane, th: Theme) needs { Hal } {
+    let ls: u32 = raw_s
+    while (ls < raw_e && (Hal.mem_read(buf + ls) == 32 || Hal.mem_read(buf + ls) == 9)) { ls += 1 }
+    let le: u32 = raw_e
+    while (le > ls && (Hal.mem_read(buf + le - 1) == 32 || Hal.mem_read(buf + le - 1) == 9 || Hal.mem_read(buf + le - 1) == 13)) { le -= 1 }
+    if ls >= le { return }
+    if Hal.mem_read(buf + ls) == 35 { return } // '#' comment
+
+    let sp: u32 = ls
+    while (sp < le && Hal.mem_read(buf + sp) != 32 && Hal.mem_read(buf + sp) != 9) { sp += 1 }
+    let wlen: u32 = sp - ls
+    let a_s: u32 = sp
+    while (a_s < le && (Hal.mem_read(buf + a_s) == 32 || Hal.mem_read(buf + a_s) == 9)) { a_s += 1 }
+
+    if bs_buf_word_eq(buf, ls, wlen, "set") {
+        // Syntax: set <name> = <value>  (or: set <name> <value>)
+        let ne: u32 = a_s
+        while (ne < le && is_ident_char(Hal.mem_read(buf + ne))) { ne += 1 }
+        let nlen: u32 = ne - a_s
+        let vs: u32 = ne
+        while (vs < le && (Hal.mem_read(buf + vs) == 32 || Hal.mem_read(buf + vs) == 9)) { vs += 1 }
+        if vs < le && Hal.mem_read(buf + vs) == 61 { // '='
+            vs += 1
+            while (vs < le && (Hal.mem_read(buf + vs) == 32 || Hal.mem_read(buf + vs) == 9)) { vs += 1 }
+        }
+        if nlen == 0 || vs >= le {
+            term_println(mut t, p0, "usage: set <var> = <value>", th.warn_col, th)
+            return
+        }
+        // Expand single `$other` RHS if present
+        let ok: bool = false
+        if Hal.mem_read(buf + vs) == 36 && vs + 1 < le {
+            let rslot: u32 = bs_var_find(buf, vs + 1, le - (vs + 1))
+            if rslot < BS_VAR_SLOTS {
+                let rbase: u32 = BS_VARS_BASE + rslot * BS_VAR_STRIDE
+                let rvl: u32 = Hal.mem_read(rbase + 2)
+                ok = bs_var_set(buf, a_s, nlen, rbase + 20, 0, rvl)
+            } else {
+                ok = bs_var_set(buf, a_s, nlen, buf, vs, le - vs)
+            }
+        } else {
+            ok = bs_var_set(buf, a_s, nlen, buf, vs, le - vs)
+        }
+        if !ok {
+            term_println(mut t, p0, "set: var table full (8 max)", th.accent_hi, th)
+        }
+    } else if bs_buf_word_eq(buf, ls, wlen, "add") || bs_buf_word_eq(buf, ls, wlen, "sub") {
+        let is_sub: bool = bs_buf_word_eq(buf, ls, wlen, "sub")
+        let ne: u32 = a_s
+        while (ne < le && is_ident_char(Hal.mem_read(buf + ne))) { ne += 1 }
+        let nlen: u32 = ne - a_s
+        let ds: u32 = ne
+        while (ds < le && (Hal.mem_read(buf + ds) == 32 || Hal.mem_read(buf + ds) == 9)) { ds += 1 }
+        let de: u32 = ds
+        while (de < le && Hal.mem_read(buf + de) != 32 && Hal.mem_read(buf + de) != 9) { de += 1 }
+        if nlen == 0 || ds >= de {
+            term_println(mut t, p0, if is_sub { "usage: sub <var> <num>" } else { "usage: add <var> <num>" }, th.warn_col, th)
+            return
+        }
+        let slot: u32 = bs_var_find(buf, a_s, nlen)
+        if slot >= BS_VAR_SLOTS {
+            term_println(mut t, p0, "math: variable not defined", th.accent_hi, th)
+            return
+        }
+        if !bs_resolve_i64_ok(buf, ds, de) {
+            term_println(mut t, p0, "math: invalid integer operand", th.warn_col, th)
+            return
+        }
+        let base: u32 = BS_VARS_BASE + slot * BS_VAR_STRIDE
+        let raw_vl: u32 = Hal.mem_read(base + 2)
+        let vl: u32 = if raw_vl > BS_VAR_VAL_MAX { BS_VAR_VAL_MAX } else { raw_vl }
+        if !bs_parse_i64_ok(base + 20, 0, vl) {
+            term_println(mut t, p0, "math: variable is not numeric", th.warn_col, th)
+            return
+        }
+        let cur: i64 = bs_parse_i64(base + 20, 0, vl)
+        let delta: i64 = bs_resolve_i64(buf, ds, de)
+        let next_v: i64 = if is_sub { bs_clamp_i64(cur - delta) } else { bs_clamp_i64(cur + delta) }
+        bs_var_write_i64(slot, next_v)
+    } else if bs_buf_word_eq(buf, ls, wlen, "repeat") {
+        if depth >= 1 {
+            term_println(mut t, p0, "repeat: nested repeat not allowed", th.warn_col, th)
+            return
+        }
+        let ce: u32 = a_s
+        while (ce < le && Hal.mem_read(buf + ce) != 32 && Hal.mem_read(buf + ce) != 9) { ce += 1 }
+        let cmd_s: u32 = ce
+        while (cmd_s < le && (Hal.mem_read(buf + cmd_s) == 32 || Hal.mem_read(buf + cmd_s) == 9)) { cmd_s += 1 }
+        if a_s >= ce || cmd_s >= le || !bs_resolve_i64_ok(buf, a_s, ce) {
+            term_println(mut t, p0, "usage: repeat <1..16> <cmd>", th.warn_col, th)
+            return
+        }
+        let raw_n: i64 = bs_resolve_i64(buf, a_s, ce)
+        if raw_n <= 0 { return }
+        let count: u32 = if raw_n > BS_REPEAT_MAX.to_u64().to_i64() { BS_REPEAT_MAX } else { raw_n.to_u64().to_u32() }
+        for _iter in 0..count {
+            bs_v2_exec_line(buf, cmd_s, le, depth + 1, mut t, p0, th)
+        }
+    } else if bs_buf_word_eq(buf, ls, wlen, "echo") {
+        bs_v2_echo_expanded(buf, a_s, le, mut t, p0, th)
+    } else if bs_buf_word_eq(buf, ls, wlen, "vars") {
+        let any: u32 = 0
+        for s in 0..BS_VAR_SLOTS {
+            let base: u32 = BS_VARS_BASE + s * BS_VAR_STRIDE
+            if Hal.mem_read(base) != 0 {
+                any += 1
+                let nl: u32 = Hal.mem_read(base + 1)
+                let vl: u32 = Hal.mem_read(base + 2)
+                let cnl: u32 = if nl > BS_VAR_NAME_MAX { BS_VAR_NAME_MAX } else { nl }
+                let cvl: u32 = if vl > BS_VAR_VAL_MAX { BS_VAR_VAL_MAX } else { vl }
+                term_print(mut t, p0, "  ", th.text_dim, th)
+                for k in 0..cnl { term_putc(mut t, p0, Hal.mem_read(base + 4 + k), th.accent_hi, th) }
+                term_print(mut t, p0, " = ", th.text_dim, th)
+                for k in 0..cvl { term_putc(mut t, p0, Hal.mem_read(base + 20 + k), th.ok_col, th) }
+                term_newline(mut t, p0, th)
+            }
+        }
+        if any == 0 { term_println(mut t, p0, "(no BloodScript vars set)", th.text_dim, th) }
+    } else if bs_buf_word_eq(buf, ls, wlen, "beep") {
+        let fq: u32 = 880
+        if a_s < le && bs_resolve_i64_ok(buf, a_s, le) {
+            let fv: i64 = bs_resolve_i64(buf, a_s, le)
+            if fv >= 20 && fv <= 20000 { fq = fv.to_u64().to_u32() }
+        }
+        v2_play_chime_note(fq, 100)
+    } else if bs_buf_word_eq(buf, ls, wlen, "sleep") {
+        let ms_v: u32 = 100
+        if a_s < le && bs_resolve_i64_ok(buf, a_s, le) {
+            let mv: i64 = bs_resolve_i64(buf, a_s, le)
+            if mv > 0 && mv <= 2000 { ms_v = mv.to_u64().to_u32() }
+        }
+        Hal.present_rect(p0.x, p0.y, p0.w, p0.h)
+        Hal.delay_ms(ms_v)
+    } else if bs_buf_word_eq(buf, ls, wlen, "clear") {
+        term_clear_body(mut t, p0, th)
+    } else if bs_buf_word_eq(buf, ls, wlen, "ls") {
+        for id in 0..FS_MAX_FILES {
+            if fs_used(id) != 0 {
+                term_print(mut t, p0, "  ", th.text_dim, th)
+                let nl: u32 = fs_name_len(id)
+                for ci in 0..nl { term_putc(mut t, p0, fs_name_byte(id, ci), th.text_main, th) }
+                term_newline(mut t, p0, th)
+            }
+        }
+    } else {
+        term_println(mut t, p0, "bs: unknown statement", th.warn_col, th)
+    }
+}
+
+// Run a BloodFS .bs script file using BloodScript v2
+fn bs_v2_run_file(fid: u32, mut t: TermState, p0: Pane, th: Theme) needs { Hal } {
+    if fid >= FS_MAX_FILES || fs_used(fid) == 0 {
+        term_println(mut t, p0, "run: script not found", th.accent_hi, th)
+        return
+    }
+    let sz: u32 = fs_size(fid)
+    let pos: u32 = 0
+    while (pos < sz) {
+        let le: u32 = pos
+        while (le < sz && fs_data_read(fid, le) != 10) { le += 1 }
+        let raw_len: u32 = le - pos
+        let clen: u32 = if raw_len > BS_LINE_CAP { BS_LINE_CAP } else { raw_len }
+        for i in 0..clen {
+            Hal.mem_write(BS_LINE_TMP + i, fs_data_read(fid, pos + i))
+        }
+        bs_v2_exec_line(BS_LINE_TMP, 0, clen, 0, mut t, p0, th)
+        pos = if le < sz { le + 1 } else { sz }
+    }
+}
+
+// Try handling interactive BloodScript v2 commands directly in the Terminal (`set`, `add`, `sub`, `repeat`, `vars`, `echo` with `$var`).
+// Returns true if the command was handled.
+fn bs_v2_try_term_cmd(sp: u32, cmd_len: u32, mut t: TermState, p0: Pane, th: Theme) -> bool needs { Hal } {
+    if cmd_len == 0 { return false }
+    if cmd_eq(sp, "set") || cmd_eq(sp, "add") || cmd_eq(sp, "sub") || cmd_eq(sp, "repeat") || cmd_eq(sp, "vars") || cmd_eq(sp, "echo") {
+        let clen: u32 = if cmd_len > BS_LINE_CAP { BS_LINE_CAP } else { cmd_len }
+        for i in 0..clen {
+            Hal.mem_write(BS_LINE_TMP + i, Hal.mem_read(CMD_BUF + i))
+        }
+        bs_v2_exec_line(BS_LINE_TMP, 0, clen, 0, mut t, p0, th)
+        return true
+    }
+    false
+}
+
+// ============================================================================
+// 2. Code Editor v2 (Workspace 2 / F2)
+//    - Enhanced Line Numbers Gutter (1, 2, 3... with active line highlight)
+//    - Single-level Undo/Redo (Ctrl+Z / Ctrl+Y) via ED_UNDO_BUF = 210500 (4KB)
+//    - Inline Find (Ctrl+F) via ED_FIND_BUF = 215000 (32B) jumping to next match
+//    - [Run] toolbar button: runs .bs via BloodScript v2, opens .html in BloodWeb
+// ============================================================================
+
+fn ed_v2_max_rows(p: Pane, app: AppV2State) -> u32 {
+    let hdr_h: u32 = if app.ed_find_open != 0 { 84 } else { 60 }
+    if p.ch >= hdr_h + 18 { (p.ch - hdr_h) / 18 } else { 6 }
+}
+
+fn ed_v2_max_cols(p: Pane) -> u32 {
+    if p.cw > 68 { (p.cw - 60) / 9 } else { 14 }
+}
+
+fn ed_v2_ensure_visible(app: AppV2State, mut os: OsState, p: Pane) needs { Hal } {
+    let fid: u32 = os.active_file
+    if fid >= FS_MAX_FILES || fs_used(fid) == 0 { return }
+    let sz: u32 = fs_size(fid)
+    if os.ed_cursor > sz { os.ed_cursor = sz }
+    let cln: u32 = ed_cursor_line(fid, os.ed_cursor)
+    let max_r: u32 = ed_v2_max_rows(p, app)
+    if cln < os.ed_scroll { os.ed_scroll = cln }
+    else if cln >= os.ed_scroll + max_r { os.ed_scroll = cln + 1 - max_r }
+}
+
+fn ed_v2_snapshot(mut app: AppV2State, os: OsState) needs { Hal } {
+    let fid: u32 = os.active_file
+    if fid >= FS_MAX_FILES || fs_used(fid) == 0 { return }
+    let sz: u32 = fs_size(fid)
+    let clen: u32 = if sz > ED_UNDO_CAP { ED_UNDO_CAP } else { sz }
+    for i in 0..clen {
+        Hal.mem_write(ED_UNDO_BUF + i, fs_data_read(fid, i))
+    }
+    app.ed_undo_fid = fid
+    app.ed_undo_len = clen
+    app.ed_undo_cursor = if os.ed_cursor > clen { clen } else { os.ed_cursor }
+    app.ed_undo_state = 1
+    app.ed_undo_dirty = 0
+}
+
+fn ed_v2_before_edit(mut app: AppV2State, os: OsState, key: u32) needs { Hal } {
+    let fid: u32 = os.active_file
+    if fid >= FS_MAX_FILES || fs_used(fid) == 0 { return }
+    let need_snap: bool = (app.ed_undo_fid != fid) || (app.ed_undo_state != 1)
+    if !need_snap && app.ed_undo_dirty != 0 {
+        if key == 10 || key == 32 || key == KEY_CTRL_V { need_snap = true }
+    }
+    if need_snap {
+        ed_v2_snapshot(mut app, os)
+    }
+    app.ed_undo_dirty = 1
+}
+
+fn ed_v2_swap_snapshot(mut app: AppV2State, mut os: OsState) -> bool needs { Hal } {
+    let fid: u32 = os.active_file
+    if fid >= FS_MAX_FILES || fs_used(fid) == 0 || app.ed_undo_fid != fid { return false }
+    let cur_sz: u32 = fs_size(fid)
+    let snap_sz: u32 = if app.ed_undo_len > ED_UNDO_CAP { ED_UNDO_CAP } else { app.ed_undo_len }
+    let max_n: u32 = if cur_sz > snap_sz { cur_sz } else { snap_sz }
+    let lim: u32 = if max_n > ED_UNDO_CAP { ED_UNDO_CAP } else { max_n }
+    for i in 0..lim {
+        let a: u32 = fs_data_read(fid, i)
+        let b: u32 = Hal.mem_read(ED_UNDO_BUF + i)
+        fs_data_write(fid, i, b)
+        Hal.mem_write(ED_UNDO_BUF + i, a)
+    }
+    let old_cur: u32 = if os.ed_cursor > cur_sz { cur_sz } else { os.ed_cursor }
+    fs_set_size(fid, snap_sz)
+    os.ed_cursor = if app.ed_undo_cursor > snap_sz { snap_sz } else { app.ed_undo_cursor }
+    app.ed_undo_len = cur_sz
+    app.ed_undo_cursor = old_cur
+    app.ed_undo_dirty = 0
+    true
+}
+
+fn ed_v2_undo(mut app: AppV2State, mut os: OsState) -> bool needs { Hal } {
+    if app.ed_undo_state != 1 { return false }
+    if ed_v2_swap_snapshot(mut app, mut os) {
+        app.ed_undo_state = 2
+        app.pending_toast = V2_TOAST_UNDO
+        return true
+    }
+    false
+}
+
+fn ed_v2_redo(mut app: AppV2State, mut os: OsState) -> bool needs { Hal } {
+    if app.ed_undo_state != 2 { return false }
+    if ed_v2_swap_snapshot(mut app, mut os) {
+        app.ed_undo_state = 1
+        app.pending_toast = V2_TOAST_REDO
+        return true
+    }
+    false
+}
+
+fn ed_v2_find_match_at(fid: u32, pos: u32, sz: u32, flen: u32) -> bool needs { Hal } {
+    if flen == 0 || pos > sz || sz - pos < flen { return false }
+    for i in 0..flen {
+        if ascii_lower(fs_data_read(fid, pos + i)) != ascii_lower(Hal.mem_read(ED_FIND_BUF + i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn ed_v2_find_jump_next(mut app: AppV2State, mut os: OsState, p: Pane, start_after_cur: bool) -> bool needs { Hal } {
+    let fid: u32 = os.active_file
+    if fid >= FS_MAX_FILES || fs_used(fid) == 0 || app.ed_find_len == 0 {
+        app.ed_find_hits = 0
+        app.ed_find_cur = 0xFFFFFFFF
+        return false
+    }
+    let sz: u32 = fs_size(fid)
+    let flen: u32 = if app.ed_find_len > ED_FIND_MAX { ED_FIND_MAX } else { app.ed_find_len }
+    if sz < flen {
+        app.ed_find_hits = 0
+        app.ed_find_cur = 0xFFFFFFFF
+        return false
+    }
+    let search_from: u32 = if start_after_cur {
+        if os.ed_cursor < sz { os.ed_cursor + 1 } else { 0 }
+    } else {
+        if os.ed_cursor <= sz { os.ed_cursor } else { 0 }
+    }
+    let first_hit: u32 = 0xFFFFFFFF
+    let next_hit: u32 = 0xFFFFFFFF
+    let hits: u32 = 0
+    let max_i: u32 = sz - flen
+    let i: u32 = 0
+    while (i <= max_i) {
+        if ed_v2_find_match_at(fid, i, sz, flen) {
+            hits += 1
+            if first_hit == 0xFFFFFFFF { first_hit = i }
+            if next_hit == 0xFFFFFFFF && i >= search_from { next_hit = i }
+        }
+        i += 1
+    }
+    app.ed_find_hits = hits
+    let target: u32 = if next_hit != 0xFFFFFFFF { next_hit } else { first_hit }
+    app.ed_find_cur = target
+    if target != 0xFFFFFFFF {
+        os.ed_cursor = target
+        ed_v2_ensure_visible(app, mut os, p)
+        return true
+    }
+    false
+}
+
+fn ed_v2_draw_line_num(x: u32, y: u32, num: u32, is_cur: bool, th: Theme) needs { Hal } {
+    if is_cur {
+        Hal.fill_rect(x, y, 36, 17, th.pill_act)
+    }
+    let fg: u32 = if is_cur { th.accent_hi } else { th.text_dim }
+    let ox: u32 = if num >= 1000 { x + 2 } else if num >= 100 { x + 6 } else if num >= 10 { x + 14 } else { x + 22 }
+    let _ = draw_u64_trans(ox, y, num.to_u64(), fg, 1)
+}
+
+fn draw_editor_v2_body(p: Pane, app: AppV2State, os: OsState, th: Theme) needs { Hal } {
+    let body_h: u32 = if p.ch > 6 { p.ch - 6 } else { 64 }
+    Hal.fill_rounded_rect(p.cx, p.cy, p.cw, body_h, 10, th.card_bg)
+    Hal.draw_rect(p.cx, p.cy, p.cw, body_h, th.border_dim)
+
+    let fid: u32 = os.active_file
+    if fid >= FS_MAX_FILES || fs_used(fid) == 0 {
+        draw_text_trans(p.cx + 18, p.cy + 18, "No file selected. Click '+ New' in File Manager.", th.text_dim, 1)
+        return
+    }
+
+    let sz: u32 = fs_size(fid)
+    let cur: u32 = if os.ed_cursor > sz { sz } else { os.ed_cursor }
+    let cln: u32 = ed_cursor_line(fid, cur)
+    let ccol: u32 = ed_cursor_col(fid, cur)
+    let syn: u32 = ed_syntax_mode(fid)
+    let is_bs: bool = ed_ends_with(fid, ".bs")
+    let is_html: bool = ed_ends_with(fid, ".html")
+
+    // Top status & toolbar inside editor
+    if p.cw > 8 {
+        Hal.fill_rounded_rect(p.cx + 2, p.cy + 2, p.cw - 4, 26, 8, th.win_title)
+    }
+
+    // Right-aligned toolbar buttons: [Find] [Run] [Save]
+    let right_limit: u32 = if p.cw > 20 { p.cw - 12 } else { 8 }
+    if p.cw > 220 {
+        Hal.fill_rounded_rect(p.cx + p.cw - 58, p.cy + 4, 52, 22, 6, th.card_bg)
+        draw_text_trans(p.cx + p.cw - 48, p.cy + 7, "Save", th.ok_col, 1)
+        right_limit = p.cw - 64
+    }
+    if p.cw > 276 {
+        let run_bg: u32 = if is_bs || is_html { th.accent } else { th.card_bg }
+        let run_fg: u32 = if is_bs || is_html { 0xFFFFFF } else { th.text_dim }
+        Hal.fill_rounded_rect(p.cx + p.cw - 108, p.cy + 4, 46, 22, 6, run_bg)
+        draw_text_trans(p.cx + p.cw - 97, p.cy + 7, "Run", run_fg, 1)
+        right_limit = p.cw - 114
+    }
+    if p.cw > 336 {
+        Hal.fill_rounded_rect(p.cx + p.cw - 158, p.cy + 4, 46, 22, 6, if app.ed_find_open != 0 { th.pill_act } else { th.card_bg })
+        draw_text_trans(p.cx + p.cw - 151, p.cy + 7, "Find", if app.ed_find_open != 0 { th.accent_hi } else { th.text_main }, 1)
+        right_limit = p.cw - 164
+    }
+    if p.cw > 470 {
+        let info_x: u32 = p.cx + p.cw - 310
+        draw_text_trans(info_x, p.cy + 7, "Ln", th.text_dim, 1)
+        let lx: u32 = draw_u64_trans(info_x + 20, p.cy + 7, (cln + 1).to_u64(), th.text_main, 1)
+        Hal.draw_char_trans(lx, p.cy + 7, 58, th.text_dim, 1)
+        let cx2: u32 = draw_u64_trans(lx + 8, p.cy + 7, (ccol + 1).to_u64(), th.text_main, 1)
+        let sx: u32 = draw_u64_trans(cx2 + 8, p.cy + 7, sz.to_u64(), th.ok_col, 1)
+        draw_text_trans(sx, p.cy + 7, "B", th.text_dim, 1)
+        right_limit = p.cw - 318
+    }
+
+    // Filename on left (clamped so it never collides with toolbar)
+    let nlen: u32 = fs_name_len(fid)
+    let avail_nc: u32 = if right_limit > 24 { (right_limit - 16) / 8 } else { 4 }
+    let max_nl: u32 = if nlen > avail_nc { avail_nc } else { nlen }
+    for ci in 0..max_nl {
+        Hal.draw_char_trans(p.cx + 12 + ci * 8, p.cy + 7, fs_name_byte(fid, ci), th.accent_hi, 1)
+    }
+
+    // Optional inline Find bar (Ctrl+F)
+    let text_y: u32 = p.cy + 36
+    if app.ed_find_open != 0 {
+        let fy: u32 = p.cy + 32
+        let fbw: u32 = if p.cw > 180 { 240 } else if p.cw > 90 { p.cw - 80 } else { 60 }
+        let clamped_fbw: u32 = if p.cw > 140 && fbw > p.cw - 130 { p.cw - 130 } else { fbw }
+        Hal.fill_rounded_rect(p.cx + 8, fy, clamped_fbw, 22, 5, th.bg_void)
+        Hal.draw_rect(p.cx + 8, fy, clamped_fbw, 22, th.accent)
+        draw_text_trans(p.cx + 14, fy + 3, "Find:", th.accent_hi, 1)
+        let max_fc: u32 = if clamped_fbw > 64 { (clamped_fbw - 58) / 8 } else { 4 }
+        let show_f: u32 = if app.ed_find_len > max_fc { max_fc } else { app.ed_find_len }
+        for fi in 0..show_f {
+            Hal.draw_char_trans(p.cx + 58 + fi * 8, fy + 3, Hal.mem_read(ED_FIND_BUF + fi), th.text_main, 1)
+        }
+        Hal.fill_rounded_rect(p.cx + 58 + show_f * 8, fy + 3, 2, 15, 1, th.accent_hi)
+
+        let nx_x: u32 = p.cx + 12 + clamped_fbw
+        if nx_x + 84 < p.cx + p.cw {
+            Hal.fill_rounded_rect(nx_x, fy, 46, 22, 5, th.win_title)
+            draw_text_trans(nx_x + 7, fy + 3, "Next", th.text_main, 1)
+            Hal.fill_rounded_rect(nx_x + 52, fy, 24, 22, 5, th.win_title)
+            draw_text_trans(nx_x + 60, fy + 3, "X", th.warn_col, 1)
+        }
+        if nx_x + 150 < p.cx + p.cw && app.ed_find_len > 0 {
+            let hx: u32 = draw_u64_trans(nx_x + 84, fy + 3, app.ed_find_hits.to_u64(), if app.ed_find_hits > 0 { th.ok_col } else { th.warn_col }, 1)
+            draw_text_trans(hx + 4, fy + 3, "hits", th.text_dim, 1)
+        }
+        text_y = p.cy + 60
+    }
+
+    // Gutter background + vertical separator
+    let gutter_top: u32 = if app.ed_find_open != 0 { p.cy + 56 } else { p.cy + 30 }
+    let gutter_h: u32 = if p.cy + body_h > gutter_top + 2 { (p.cy + body_h) - gutter_top - 2 } else { 32 }
+    Hal.fill_rect(p.cx + 2, gutter_top, 38, gutter_h, th.bg_void)
+    Hal.fill_rect(p.cx + 40, gutter_top, 1, gutter_h, th.border_dim)
+
+    // Scrollable syntax-highlighted text area with line numbers & Find highlights
+    let max_c: u32 = ed_v2_max_cols(p)
+    let max_r: u32 = ed_v2_max_rows(p, app)
+    let text_x: u32 = p.cx + 46
+    let scroll: u32 = os.ed_scroll
+
+    let line_idx: u32 = 0
+    let col: u32 = 0
+    let cur_drawn: bool = false
+    let in_str: bool = false
+    let in_cmt: bool = false
+    let in_tag: bool = false
+    let line_md: u32 = 0
+    let kw_rem: u32 = 0
+    let find_hl_rem: u32 = 0
+    let flen: u32 = if app.ed_find_len > ED_FIND_MAX { ED_FIND_MAX } else { app.ed_find_len }
+
+    if scroll == 0 {
+        ed_v2_draw_line_num(p.cx + 3, text_y, 1, cln == 0, th)
+    }
+
+    for i in 0..sz {
+        if i == cur && line_idx >= scroll && line_idx < scroll + max_r && col < max_c {
+            let vrow: u32 = line_idx - scroll
+            Hal.fill_rounded_rect(text_x + col * 9, text_y + vrow * 18 + 1, 3, 15, 1, th.accent_hi)
+            cur_drawn = true
+        }
+        let ch: u32 = fs_data_read(fid, i)
+        if ch == 10 {
+            line_idx += 1
+            col = 0
+            in_str = false; in_cmt = false; line_md = 0; kw_rem = 0; find_hl_rem = 0
+            if line_idx >= scroll && line_idx < scroll + max_r {
+                let vrow: u32 = line_idx - scroll
+                ed_v2_draw_line_num(p.cx + 3, text_y + vrow * 18, line_idx + 1, line_idx == cln, th)
+            }
+        } else {
+            if app.ed_find_open != 0 && flen > 0 && find_hl_rem == 0 {
+                if ed_v2_find_match_at(fid, i, sz, flen) {
+                    find_hl_rem = flen
+                }
+            }
+            let fg: u32 = th.text_main
+            if syn == 1 {
+                if !in_str && !in_cmt && ch == 47 && i + 1 < sz && fs_data_read(fid, i + 1) == 47 { in_cmt = true }
+                if in_cmt { fg = th.text_dim }
+                else if ch == 34 { fg = th.ok_col; in_str = !in_str }
+                else if in_str { fg = th.ok_col }
+                else if kw_rem > 0 { fg = th.accent_hi; kw_rem -= 1 }
+                else if is_ident_char(ch) && (i == 0 || !is_ident_char(fs_data_read(fid, i - 1))) {
+                    let we: u32 = i + 1
+                    while (we < sz && is_ident_char(fs_data_read(fid, we))) { we += 1 }
+                    if ed_is_blood_kw(fid, i, we - i) { fg = th.accent_hi; kw_rem = (we - i) - 1 }
+                    else if ch >= 48 && ch <= 57 { fg = th.warn_col }
+                } else if ch >= 48 && ch <= 57 { fg = th.warn_col }
+            } else if syn == 2 {
+                if ch == 60 { in_tag = true; fg = th.info_col }
+                else if ch == 62 { in_tag = false; fg = th.info_col }
+                else if in_tag {
+                    if ch == 34 { in_str = !in_str; fg = th.ok_col }
+                    else if in_str { fg = th.ok_col }
+                    else { fg = th.info_col }
+                }
+            } else if syn == 3 {
+                if col == 0 {
+                    if ch == 35 { line_md = 1 } else if ch == 45 { line_md = 2 }
+                }
+                if line_md == 1 { fg = th.accent_hi } else if line_md == 2 { fg = th.ok_col }
+            } else if is_bs {
+                if col == 0 && ch == 35 { in_cmt = true }
+                if in_cmt { fg = th.text_dim }
+                else if ch == 36 { fg = th.warn_col }
+            }
+
+            if line_idx >= scroll && line_idx < scroll + max_r && col < max_c {
+                let vrow: u32 = line_idx - scroll
+                let dx: u32 = text_x + col * 9
+                let dy: u32 = text_y + vrow * 18
+                if find_hl_rem > 0 {
+                    Hal.fill_rect(dx, dy, 9, 16, 0xF59E0B)
+                    Hal.draw_char_trans(dx, dy, ch, 0x09090B, 1)
+                } else {
+                    Hal.draw_char_trans(dx, dy, ch, fg, 1)
+                }
+            }
+            if find_hl_rem > 0 { find_hl_rem -= 1 }
+            col += 1
+        }
+    }
+    if !cur_drawn && cur == sz && line_idx >= scroll && line_idx < scroll + max_r {
+        let vrow: u32 = line_idx - scroll
+        let dcol: u32 = if col >= max_c { if max_c > 0 { max_c - 1 } else { 0 } } else { col }
+        Hal.fill_rounded_rect(text_x + dcol * 9, text_y + vrow * 18 + 1, 3, 15, 1, th.accent_hi)
+    }
+}
+
+fn draw_editor_v2_pane(p: Pane, focused: bool, app: AppV2State, os: OsState, th: Theme) needs { Hal } {
+    draw_pane_frame(p, "Code Editor v2", "Ctrl+Z/Y | Ctrl+F | Run", focused, th)
+    draw_editor_v2_body(p, app, os, th)
+}
+
+// Execute Editor [Run] action:
+//   - .bs file   -> runs via BloodScript v2 in Terminal (switches to WS 0)
+//   - .html/else -> opens file://<name> in BloodWeb v5 (switches to WS 4)
+fn ed_v2_run_active(mut app: AppV2State, mut os: OsState, mut t: TermState, p_term: Pane, th: Theme) -> u32 needs { Hal } {
+    let fid: u32 = os.active_file
+    if fid >= FS_MAX_FILES || fs_used(fid) == 0 { return V2_ACT_NONE }
+    if ed_ends_with(fid, ".bs") {
+        os.ws = 0
+        os.focus = 0
+        term_print(mut t, p_term, "[Run] ", th.accent_hi, th)
+        let nl: u32 = fs_name_len(fid)
+        for ci in 0..nl { term_putc(mut t, p_term, fs_name_byte(fid, ci), th.ok_col, th) }
+        term_newline(mut t, p_term, th)
+        bs_v2_run_file(fid, mut t, p_term, th)
+        term_prompt(mut t, p_term, th)
+        app.pending_toast = V2_TOAST_RUN_SCRIPT
+        return V2_ACT_REDRAW_ALL
+    }
+    // Open .html (or any text file) directly in BloodWeb (F5)
+    let pfx: str = "file://"
+    let out_l: u32 = 0
+    for pi in 0..7 {
+        Hal.mem_write(WEB_URL_BUF + out_l, pfx.byte(pi).to_u32())
+        out_l += 1
+    }
+    let nl: u32 = fs_name_len(fid)
+    for ci in 0..nl {
+        if out_l < WEB_URL_MAX {
+            Hal.mem_write(WEB_URL_BUF + out_l, fs_name_byte(fid, ci))
+            out_l += 1
+        }
+    }
+    os.web_url_len = out_l
+    web_v5_tabs_init(mut app, os)
+    web_hist_push(mut os)
+    web_v5_load_current(mut os)
+    web_v5_tab_save_current(app, os)
+    os.ws = 4
+    os.focus = 0
+    os.web_url_focus = 0
+    V2_ACT_REDRAW_ALL
+}
+
+// Handle mouse click inside Editor v2 pane (Workspace 1 right).
+// Returns V2_ACT_* code for caller.
+fn ed_v2_handle_click(mx: u32, my: u32, p1: Pane, p_term: Pane, mut app: AppV2State, mut os: OsState, mut t: TermState, th: Theme) -> u32 needs { Hal } {
+    let fid: u32 = os.active_file
+    if fid >= FS_MAX_FILES || fs_used(fid) == 0 { return V2_ACT_NONE }
+
+    // Top toolbar buttons: [Find] [Run] [Save]
+    if my >= p1.cy + 2 && my <= p1.cy + 28 {
+        if p1.cw > 220 && mx >= p1.cx + p1.cw - 58 && mx <= p1.cx + p1.cw - 6 {
+            os.disk_msg = if Hal.disk_save(os.theme_id) != 0 { 1 } else { 2 }
+            app.pending_toast = os.disk_msg
+            return V2_ACT_REDRAW_FM_ED
+        }
+        if p1.cw > 276 && mx >= p1.cx + p1.cw - 108 && mx <= p1.cx + p1.cw - 62 {
+            return ed_v2_run_active(mut app, mut os, mut t, p_term, th)
+        }
+        if p1.cw > 336 && mx >= p1.cx + p1.cw - 158 && mx <= p1.cx + p1.cw - 112 {
+            app.ed_find_open = if app.ed_find_open == 0 { 1 } else { 0 }
+            if app.ed_find_open != 0 && app.ed_find_len > 0 {
+                let _ = ed_v2_find_jump_next(mut app, mut os, p1, false)
+            }
+            return V2_ACT_REDRAW_PANE
+        }
+    }
+
+    // Inline Find bar clicks
+    if app.ed_find_open != 0 && my >= p1.cy + 32 && my <= p1.cy + 54 {
+        let fbw: u32 = if p1.cw > 180 { 240 } else if p1.cw > 90 { p1.cw - 80 } else { 60 }
+        let clamped_fbw: u32 = if p1.cw > 140 && fbw > p1.cw - 130 { p1.cw - 130 } else { fbw }
+        let nx_x: u32 = p1.cx + 12 + clamped_fbw
+        if mx >= nx_x && mx <= nx_x + 46 {
+            let _ = ed_v2_find_jump_next(mut app, mut os, p1, true)
+            return V2_ACT_REDRAW_PANE
+        } else if mx >= nx_x + 52 && mx <= nx_x + 76 {
+            app.ed_find_open = 0
+            return V2_ACT_REDRAW_PANE
+        }
+        return V2_ACT_NONE
+    }
+
+    // Click-to-place cursor in text area
+    let text_y: u32 = if app.ed_find_open != 0 { p1.cy + 60 } else { p1.cy + 36 }
+    let max_r: u32 = ed_v2_max_rows(p1, app)
+    if mx >= p1.cx + 46 && mx < p1.cx + p1.cw && my >= text_y && my < text_y + max_r * 18 {
+        let trow: u32 = os.ed_scroll + (my - text_y) / 18
+        let tcol: u32 = (mx - (p1.cx + 46)) / 9
+        os.ed_cursor = ed_pos_from_click(fid, trow, tcol)
+        ed_v2_ensure_visible(app, mut os, p1)
+        return V2_ACT_REDRAW_PANE
+    }
+    V2_ACT_NONE
+}
+
+// Handle key press in Editor v2 (Workspace 1 right).
+// Supports Ctrl+Z (Undo), Ctrl+Y (Redo), Ctrl+F (Find), Ctrl+C/V, arrows, editing.
+fn ed_v2_handle_key(key: u32, p1: Pane, mut app: AppV2State, mut os: OsState) -> u32 needs { Hal } {
+    let fid: u32 = os.active_file
+    if fid >= FS_MAX_FILES || fs_used(fid) == 0 { return V2_ACT_NONE }
+    let sz: u32 = fs_size(fid)
+    if os.ed_cursor > sz { os.ed_cursor = sz }
+
+    if key == KEY_CTRL_F {
+        app.ed_find_open = if app.ed_find_open == 0 { 1 } else { 0 }
+        if app.ed_find_open != 0 && app.ed_find_len > 0 {
+            let _ = ed_v2_find_jump_next(mut app, mut os, p1, false)
+        }
+        return V2_ACT_REDRAW_PANE
+    }
+    if key == V2_KEY_CTRL_Z {
+        if ed_v2_undo(mut app, mut os) {
+            ed_v2_ensure_visible(app, mut os, p1)
+            os.disk_msg = 0
+            return V2_ACT_REDRAW_FM_ED
+        }
+        return V2_ACT_NONE
+    }
+    if key == V2_KEY_CTRL_Y {
+        if ed_v2_redo(mut app, mut os) {
+            ed_v2_ensure_visible(app, mut os, p1)
+            os.disk_msg = 0
+            return V2_ACT_REDRAW_FM_ED
+        }
+        return V2_ACT_NONE
+    }
+
+    // Inline Find input mode
+    if app.ed_find_open != 0 {
+        if key == 27 {
+            app.ed_find_open = 0
+            return V2_ACT_REDRAW_PANE
+        } else if key == 10 {
+            let _ = ed_v2_find_jump_next(mut app, mut os, p1, true)
+            return V2_ACT_REDRAW_PANE
+        } else if key == 8 {
+            if app.ed_find_len > 0 {
+                app.ed_find_len -= 1
+                let _ = ed_v2_find_jump_next(mut app, mut os, p1, false)
+                return V2_ACT_REDRAW_PANE
+            }
+            return V2_ACT_NONE
+        } else if key >= 32 && key <= 126 {
+            if app.ed_find_len < ED_FIND_MAX {
+                Hal.mem_write(ED_FIND_BUF + app.ed_find_len, key)
+                app.ed_find_len += 1
+                let _ = ed_v2_find_jump_next(mut app, mut os, p1, false)
+                return V2_ACT_REDRAW_PANE
+            }
+            return V2_ACT_NONE
+        }
+    }
+
+    let changed: bool = false
+    let moved_cur: bool = false
+    if key == KEY_CTRL_C {
+        let col_c: u32 = ed_cursor_col(fid, os.ed_cursor)
+        let ls: u32 = if os.ed_cursor >= col_c { os.ed_cursor - col_c } else { 0 }
+        let le: u32 = ls
+        while (le < sz && fs_data_read(fid, le) != 10) { le += 1 }
+        let raw_cl: u32 = if le >= ls { le - ls } else { 0 }
+        let cl: u32 = if raw_cl > CLIP_CAP { CLIP_CAP } else { raw_cl }
+        for ci in 0..cl { Hal.mem_write(CLIP_BUF + ci, fs_data_read(fid, ls + ci)) }
+        os.clip_len = cl
+        app.pending_toast = 9
+        return V2_ACT_NONE
+    } else if key == KEY_CTRL_V {
+        if os.clip_len > 0 {
+            ed_v2_before_edit(mut app, os, key)
+            for ci in 0..os.clip_len {
+                let ch: u32 = Hal.mem_read(CLIP_BUF + ci)
+                if ch == 10 || (ch >= 32 && ch <= 126) {
+                    if ed_insert_char(fid, mut os, ch) { changed = true }
+                }
+            }
+        }
+    } else if key == KEY_LEFT {
+        if os.ed_cursor > 0 { os.ed_cursor -= 1; moved_cur = true }
+    } else if key == KEY_RIGHT {
+        if os.ed_cursor < sz { os.ed_cursor += 1; moved_cur = true }
+    } else if key == KEY_UP {
+        os.ed_cursor = ed_move_up(fid, os.ed_cursor); moved_cur = true
+    } else if key == KEY_DOWN {
+        os.ed_cursor = ed_move_down(fid, os.ed_cursor); moved_cur = true
+    } else if key == 8 {
+        if os.ed_cursor > 0 {
+            ed_v2_before_edit(mut app, os, key)
+            if ed_backspace(fid, mut os) { changed = true }
+        }
+    } else if key == 10 || (key >= 32 && key <= 126) {
+        ed_v2_before_edit(mut app, os, key)
+        if ed_insert_char(fid, mut os, key) { changed = true }
+    }
+
+    if changed || moved_cur {
+        ed_v2_ensure_visible(app, mut os, p1)
+        if changed {
+            os.disk_msg = 0
+            return V2_ACT_REDRAW_FM_ED
+        }
+        return V2_ACT_REDRAW_PANE
+    }
+    V2_ACT_NONE
+}
+
+// ============================================================================
+// 3. BloodWeb v5 (Workspace 5 / F5)
+//    - 3 Browser Tabs (Ctrl+T new, Ctrl+W close, click pill) in WEB_TABS_BASE
+//    - Reader Mode toggle button [Rd] (cleaner large-margin reading view)
+//    - Save Page (Ctrl+S or [Sv]) -> saves up to 4KB HTML to saved.html
+//    - blood://news Aggregated Dashboard (HN, Lobsters, 68k News, Wikipedia)
+// ============================================================================
+
+fn web_v5_tab_base(slot: u32) -> u32 {
+    let s: u32 = if slot < WEB_TABS_MAX { slot } else { 0 }
+    WEB_TABS_BASE + s * WEB_TAB_STRIDE
+}
+
+fn web_v5_tab_used(slot: u32) -> u32 needs { Hal } {
+    if slot >= WEB_TABS_MAX { return 0 }
+    Hal.mem_read(web_v5_tab_base(slot) + 1)
+}
+
+fn web_v5_tab_save_current(app: AppV2State, os: OsState) needs { Hal } {
+    let slot: u32 = if app.web_tab_cur < WEB_TABS_MAX { app.web_tab_cur } else { 0 }
+    let base: u32 = web_v5_tab_base(slot)
+    let clen: u32 = if os.web_url_len > WEB_URL_MAX { WEB_URL_MAX } else { os.web_url_len }
+    Hal.mem_write(base + 0, clen)
+    Hal.mem_write(base + 1, 1)
+    Hal.mem_write(base + 2, os.web_scroll & 255)
+    Hal.mem_write(base + 3, (os.web_scroll >> 8) & 255)
+    for i in 0..clen {
+        Hal.mem_write(base + 4 + i, Hal.mem_read(WEB_URL_BUF + i))
+    }
+}
+
+fn web_v5_tabs_init(mut app: AppV2State, os: OsState) needs { Hal } {
+    if app.web_tabs_inited != 0 { return }
+    for s in 0..WEB_TABS_MAX {
+        let base: u32 = web_v5_tab_base(s)
+        Hal.mem_write(base + 0, 0)
+        Hal.mem_write(base + 1, 0)
+        Hal.mem_write(base + 2, 0)
+        Hal.mem_write(base + 3, 0)
+    }
+    app.web_tab_cur = 0
+    app.web_tab_count = 1
+    app.web_tabs_inited = 1
+    web_v5_tab_save_current(app, os)
+}
+
+fn web_v5_recount_tabs(mut app: AppV2State) needs { Hal } {
+    let c: u32 = 0
+    for s in 0..WEB_TABS_MAX {
+        if web_v5_tab_used(s) != 0 { c += 1 }
+    }
+    app.web_tab_count = if c == 0 { 1 } else { c }
+}
+
+fn web_v5_load_news(mut os: OsState) needs { Hal } {
+    let plen: u32 = 0
+    web_page_puts(mut plen, "<h1>BloodWeb News Hub</h1><p>Aggregated tech &amp; world news dashboard for BloodOS v2.0. Click any source below to read live.</p><hr><h2>Live Network Status</h2><li>Transport: <b>")
+    if Hal.net_is_wifi() != 0 {
+        web_page_puts(mut plen, "Wi-Fi (TLS/HTTPS enabled)")
+    } else if Hal.net_present() != 0 {
+        web_page_puts(mut plen, "Bare-Metal Ethernet (HTTP)")
+    } else {
+        web_page_puts(mut plen, "Offline (local pages only)")
+    }
+    web_page_puts(mut plen, "</b> | Link: <b>")
+    web_page_puts(mut plen, if Hal.net_link_up() != 0 { "ONLINE" } else { "OFFLINE" })
+    web_page_puts(mut plen, "</b>")
+    let ip: u32 = Hal.net_ip()
+    if ip != 0 {
+        web_page_puts(mut plen, " | IPv4: <code>")
+        web_page_put_u64(mut plen, ((ip >> 24) & 255).to_u64())
+        web_page_putc(mut plen, 46)
+        web_page_put_u64(mut plen, ((ip >> 16) & 255).to_u64())
+        web_page_putc(mut plen, 46)
+        web_page_put_u64(mut plen, ((ip >> 8) & 255).to_u64())
+        web_page_putc(mut plen, 46)
+        web_page_put_u64(mut plen, (ip & 255).to_u64())
+        web_page_puts(mut plen, "</code>")
+    }
+    web_page_puts(mut plen, "</li><li>Clock: <code>")
+    web_page_put_u64(mut plen, Hal.rtc_year().to_u64())
+    web_page_putc(mut plen, 45)
+    let mo_n: u32 = Hal.rtc_month()
+    if mo_n < 10 { web_page_putc(mut plen, 48) }
+    web_page_put_u64(mut plen, mo_n.to_u64())
+    web_page_putc(mut plen, 45)
+    let dy_n: u32 = Hal.rtc_day()
+    if dy_n < 10 { web_page_putc(mut plen, 48) }
+    web_page_put_u64(mut plen, dy_n.to_u64())
+    web_page_putc(mut plen, 32)
+    let hr_n: u32 = local_hour()
+    if hr_n < 10 { web_page_putc(mut plen, 48) }
+    web_page_put_u64(mut plen, hr_n.to_u64())
+    web_page_putc(mut plen, 58)
+    let mn_n: u32 = Hal.rtc_min()
+    if mn_n < 10 { web_page_putc(mut plen, 48) }
+    web_page_put_u64(mut plen, mn_n.to_u64())
+    web_page_puts(mut plen, "</code></li><hr><h2>Featured News Feeds</h2>")
+    web_page_puts(mut plen, "<li><a href=\"https://news.ycombinator.com\">Hacker News</a> - Startup, programming &amp; systems front page (HTTPS)</li>")
+    web_page_puts(mut plen, "<li><a href=\"https://lobste.rs\">Lobsters</a> - Computing-focused links &amp; kernel engineering (HTTPS)</li>")
+    web_page_puts(mut plen, "<li><a href=\"http://68k.news\">68k News</a> - Ultra-fast retro world headlines (works on HTTP &amp; Wi-Fi!)</li>")
+    web_page_puts(mut plen, "<li><a href=\"https://en.m.wikipedia.org/wiki/Portal:Current_events\">Wikipedia Current Events</a> - Daily encyclopedia world digest (or type <code>w topic</code>)</li>")
+    web_page_puts(mut plen, "<hr><h2>Quick Actions</h2><p><a href=\"blood://home\">Home</a> | <a href=\"blood://bookmarks\">Bookmarks</a> | <a href=\"file://saved.html\">Open saved.html</a> | <a href=\"blood://sys\">System Report</a></p><p>Tip: Press <code>Ctrl+T</code> for a new tab, click <b>[Rd]</b> for Reader Mode, or press <code>Ctrl+S</code> to save any page to <code>saved.html</code>!</p>")
+    os.web_page_len = plen
+    os.web_scroll = 0
+}
+
+// Wraps web_load_current with blood://news support
+fn web_v5_load_current(mut os: OsState) needs { Hal } {
+    if web_url_eq(os, "blood://news") {
+        web_v5_load_news(mut os)
+        return
+    }
+    web_load_current(mut os)
+}
+
+fn web_v5_navigate_str(mut app: AppV2State, mut os: OsState, s: str) needs { Hal } {
+    web_v5_tabs_init(mut app, os)
+    web_url_set_str(mut os, s)
+    web_hist_push(mut os)
+    web_v5_load_current(mut os)
+    web_v5_tab_save_current(app, os)
+}
+
+fn web_v5_tab_switch(mut app: AppV2State, mut os: OsState, target: u32) -> bool needs { Hal } {
+    web_v5_tabs_init(mut app, os)
+    if target >= WEB_TABS_MAX || web_v5_tab_used(target) == 0 { return false }
+    if target == app.web_tab_cur { return false }
+    web_v5_tab_save_current(app, os)
+    app.web_tab_cur = target
+    let base: u32 = web_v5_tab_base(target)
+    let raw_l: u32 = Hal.mem_read(base + 0)
+    let clen: u32 = if raw_l > WEB_URL_MAX { WEB_URL_MAX } else { raw_l }
+    for i in 0..clen {
+        Hal.mem_write(WEB_URL_BUF + i, Hal.mem_read(base + 4 + i))
+    }
+    os.web_url_len = clen
+    let saved_scroll: u32 = Hal.mem_read(base + 2) | (Hal.mem_read(base + 3) << 8)
+    web_v5_load_current(mut os)
+    os.web_scroll = if saved_scroll > 8000 { 8000 } else { saved_scroll }
+    os.web_url_focus = 0
+    true
+}
+
+fn web_v5_tab_new(mut app: AppV2State, mut os: OsState) -> bool needs { Hal } {
+    web_v5_tabs_init(mut app, os)
+    web_v5_tab_save_current(app, os)
+    let free_slot: u32 = WEB_TABS_MAX
+    for s in 0..WEB_TABS_MAX {
+        if web_v5_tab_used(s) == 0 {
+            free_slot = s
+            break
+        }
+    }
+    if free_slot >= WEB_TABS_MAX {
+        app.pending_toast = V2_TOAST_TAB_MAX
+        return false
+    }
+    app.web_tab_cur = free_slot
+    web_url_set_str(mut os, "blood://news")
+    web_hist_push(mut os)
+    web_v5_load_current(mut os)
+    web_v5_tab_save_current(app, os)
+    web_v5_recount_tabs(mut app)
+    os.web_url_focus = 0
+    app.pending_toast = V2_TOAST_TAB_NEW
+    true
+}
+
+fn web_v5_tab_close(mut app: AppV2State, mut os: OsState, slot: u32) -> bool needs { Hal } {
+    web_v5_tabs_init(mut app, os)
+    if slot >= WEB_TABS_MAX || web_v5_tab_used(slot) == 0 { return false }
+    web_v5_recount_tabs(mut app)
+    if app.web_tab_count <= 1 {
+        // Last tab: reset to blood://home instead of closing browser
+        web_v5_navigate_str(mut app, mut os, "blood://home")
+        return true
+    }
+    let base: u32 = web_v5_tab_base(slot)
+    Hal.mem_write(base + 1, 0)
+    Hal.mem_write(base + 0, 0)
+    web_v5_recount_tabs(mut app)
+    if app.web_tab_cur == slot {
+        // Switch to first remaining active tab
+        for s in 0..WEB_TABS_MAX {
+            if web_v5_tab_used(s) != 0 {
+                app.web_tab_cur = s
+                let nb: u32 = web_v5_tab_base(s)
+                let raw_l: u32 = Hal.mem_read(nb + 0)
+                let clen: u32 = if raw_l > WEB_URL_MAX { WEB_URL_MAX } else { raw_l }
+                for i in 0..clen { Hal.mem_write(WEB_URL_BUF + i, Hal.mem_read(nb + 4 + i)) }
+                os.web_url_len = clen
+                let saved_scroll: u32 = Hal.mem_read(nb + 2) | (Hal.mem_read(nb + 3) << 8)
+                web_v5_load_current(mut os)
+                os.web_scroll = if saved_scroll > 8000 { 8000 } else { saved_scroll }
+                break
+            }
+        }
+    }
+    os.web_url_focus = 0
+    true
+}
+
+// Save current HTML page (up to 4KB) into saved.html in BloodFS
+fn web_v5_save_page(mut app: AppV2State, os: OsState) -> u32 needs { Hal } {
+    let fid: u32 = fs_find_str("saved.html")
+    if fid >= FS_MAX_FILES {
+        fid = fs_create_str("saved.html", "")
+    }
+    if fid >= FS_MAX_FILES {
+        app.pending_toast = V2_TOAST_FS_FULL
+        return 0
+    }
+    let sz: u32 = if os.web_page_len > FS_FILE_CAP { FS_FILE_CAP } else { os.web_page_len }
+    for i in 0..sz {
+        fs_data_write(fid, i, Hal.mem_read(WEB_PAGE_BUF + i))
+    }
+    fs_set_size(fid, sz)
+    if Hal.disk_save(os.theme_id) != 0 {
+        app.pending_toast = V2_TOAST_PAGE_SAVED
+        1
+    } else {
+        app.pending_toast = V2_TOAST_PAGE_RAM
+        2
+    }
+}
+
+fn draw_web_v5_body(p: Pane, mut app: AppV2State, mut os: OsState, th: Theme) needs { Hal } {
+    web_v5_tabs_init(mut app, os)
+    Hal.fill_rect(p.cx, p.cy, p.cw, p.ch, th.win_bg)
+
+    // Row 0: Browser Tab Strip ([Tab 1 x] [Tab 2 x] [Tab 3 x] [+])
+    let tab_y: u32 = p.cy
+    let tab_x: u32 = p.cx
+    let tab_w: u32 = 166
+    for s in 0..WEB_TABS_MAX {
+        if web_v5_tab_used(s) != 0 && tab_x + tab_w <= p.cx + p.cw {
+            let is_cur: bool = (s == app.web_tab_cur)
+            Hal.fill_rounded_rect(tab_x, tab_y, tab_w, 24, 6, if is_cur { th.accent } else { th.card_bg })
+            if !is_cur { Hal.draw_rect(tab_x, tab_y, tab_w, 24, th.border_dim) }
+            let fg: u32 = if is_cur { 0xFFFFFF } else { th.text_dim }
+            draw_text_trans(tab_x + 8, tab_y + 4, "T", fg, 1)
+            let _ = draw_u64_trans(tab_x + 16, tab_y + 4, (s + 1).to_u64(), fg, 1)
+            Hal.draw_char_trans(tab_x + 24, tab_y + 4, 58, fg, 1) // ':'
+            // Show short URL label inside tab
+            let base: u32 = web_v5_tab_base(s)
+            let ulen: u32 = if is_cur { os.web_url_len } else { Hal.mem_read(base + 0) }
+            let clen: u32 = if ulen > WEB_URL_MAX { WEB_URL_MAX } else { ulen }
+            let skip: u32 = 0
+            if clen > 8 {
+                let c0: u32 = if is_cur { Hal.mem_read(WEB_URL_BUF) } else { Hal.mem_read(base + 4) }
+                if c0 == 104 || c0 == 98 || c0 == 102 { // h/b/f scheme
+                    let si: u32 = 0
+                    while (si + 2 < clen && si < 10) {
+                        let b0: u32 = if is_cur { Hal.mem_read(WEB_URL_BUF + si) } else { Hal.mem_read(base + 4 + si) }
+                        let b1: u32 = if is_cur { Hal.mem_read(WEB_URL_BUF + si + 1) } else { Hal.mem_read(base + 4 + si + 1) }
+                        let b2: u32 = if is_cur { Hal.mem_read(WEB_URL_BUF + si + 2) } else { Hal.mem_read(base + 4 + si + 2) }
+                        if b0 == 58 && b1 == 47 && b2 == 47 { skip = si + 3; break }
+                        si += 1
+                    }
+                }
+            }
+            let rem_u: u32 = if clen > skip { clen - skip } else { 0 }
+            let show_c: u32 = if rem_u > 12 { 12 } else { rem_u }
+            for ci in 0..show_c {
+                let ch: u32 = if is_cur { Hal.mem_read(WEB_URL_BUF + skip + ci) } else { Hal.mem_read(base + 4 + skip + ci) }
+                Hal.draw_char_trans(tab_x + 36 + ci * 8, tab_y + 4, ch, if is_cur { 0xFFFFFF } else { th.text_main }, 1)
+            }
+            // Close 'x' button at right end of tab pill
+            draw_text_trans(tab_x + tab_w - 16, tab_y + 4, "x", if is_cur { 0xFFE4E6 } else { th.text_dim }, 1)
+            tab_x += tab_w + 6
+        }
+    }
+    if app.web_tab_count < WEB_TABS_MAX && tab_x + 28 <= p.cx + p.cw {
+        Hal.fill_rounded_rect(tab_x, tab_y, 28, 24, 6, th.card_bg)
+        Hal.draw_rect(tab_x, tab_y, 28, 24, th.border_dim)
+        draw_text_trans(tab_x + 10, tab_y + 4, "+", th.accent_hi, 1)
+    }
+
+    // Row 1: Browser Toolbar: [<] [>] [R] [Home] [URL Bar] [Go] [Rd] [Sv] [+BM] [Find] [^] [v]
+    let ty: u32 = p.cy + 28
+    Hal.fill_rounded_rect(p.cx, ty, 28, 28, 6, th.card_bg)
+    draw_text_trans(p.cx + 10, ty + 6, "<", if os.web_hist_idx > 0 { th.text_main } else { th.text_dim }, 1)
+    Hal.fill_rounded_rect(p.cx + 32, ty, 28, 28, 6, th.card_bg)
+    draw_text_trans(p.cx + 42, ty + 6, ">", if os.web_hist_idx + 1 < os.web_hist_len { th.text_main } else { th.text_dim }, 1)
+    Hal.fill_rounded_rect(p.cx + 64, ty, 28, 28, 6, th.card_bg)
+    draw_text_trans(p.cx + 74, ty + 6, "R", th.text_main, 1)
+    Hal.fill_rounded_rect(p.cx + 96, ty, 46, 28, 6, th.card_bg)
+    draw_text_trans(p.cx + 103, ty + 6, "Home", th.accent_hi, 1)
+
+    let url_x: u32 = p.cx + 148
+    let url_w: u32 = if p.cw > 530 { p.cw - 410 } else { 120 }
+    Hal.fill_rounded_rect(url_x, ty, url_w, 28, 6, th.bg_void)
+    Hal.draw_rect(url_x, ty, url_w, 28, if os.web_url_focus != 0 { th.accent } else { th.border_dim })
+    let max_uc: u32 = if url_w > 24 { (url_w - 20) / 8 } else { 10 }
+    let show_u: u32 = if os.web_url_len > max_uc { max_uc } else { os.web_url_len }
+    for ui in 0..show_u {
+        Hal.draw_char_trans(url_x + 10 + ui * 8, ty + 6, Hal.mem_read(WEB_URL_BUF + ui), th.text_main, 1)
+    }
+    if os.web_url_focus != 0 {
+        Hal.fill_rounded_rect(url_x + 10 + show_u * 8, ty + 6, 3, 15, 1, th.accent_hi)
+    }
+
+    let go_x: u32 = url_x + url_w + 6
+    Hal.fill_rounded_rect(go_x, ty, 36, 28, 6, th.accent)
+    draw_text_trans(go_x + 10, ty + 6, "Go", 0xFFFFFF, 1)
+    Hal.fill_rounded_rect(go_x + 40, ty, 32, 28, 6, if app.web_reader_mode != 0 { th.accent } else { th.card_bg })
+    draw_text_trans(go_x + 48, ty + 6, "Rd", if app.web_reader_mode != 0 { 0xFFFFFF } else { th.info_col }, 1)
+    Hal.fill_rounded_rect(go_x + 76, ty, 32, 28, 6, th.card_bg)
+    draw_text_trans(go_x + 84, ty + 6, "Sv", th.ok_col, 1)
+    Hal.fill_rounded_rect(go_x + 112, ty, 38, 28, 6, th.card_bg)
+    draw_text_trans(go_x + 119, ty + 6, "+BM", th.warn_col, 1)
+    Hal.fill_rounded_rect(go_x + 154, ty, 42, 28, 6, if os.web_find_open != 0 { th.pill_act } else { th.card_bg })
+    draw_text_trans(go_x + 159, ty + 6, "Find", if os.web_find_open != 0 { th.accent_hi } else { th.text_main }, 1)
+    Hal.fill_rounded_rect(go_x + 200, ty, 26, 28, 6, th.card_bg)
+    draw_text_trans(go_x + 209, ty + 6, "^", th.text_main, 1)
+    Hal.fill_rounded_rect(go_x + 230, ty, 26, 28, 6, th.card_bg)
+    draw_text_trans(go_x + 239, ty + 6, "v", th.text_main, 1)
+
+    // Row 2: Quick Bookmarks Bar (includes News Hub pill!)
+    let by: u32 = ty + 34
+    let is_wifi: bool = Hal.net_is_wifi() != 0
+    let bm_cnt: u64 = if is_wifi { 9 } else { 7 }
+    for bi_u64 in 0..bm_cnt {
+        let bi: u32 = bi_u64.to_u32()
+        let bx: u32 = p.cx + bi * 92
+        if bx + 86 <= p.cx + p.cw {
+            Hal.fill_rounded_rect(bx, by, 86, 22, 5, th.card_bg)
+            let blbl: str = if bi == 0 { "News Hub" }
+                else if bi == 1 { "Home" }
+                else if bi == 2 { "Bookmarks" }
+                else if bi == 3 { if is_wifi { "HN Live" } else { "cern.ch" } }
+                else if bi == 4 { if is_wifi { "68k News" } else { "index.html" } }
+                else if bi == 5 { if is_wifi { "Wikipedia" } else { "Files" } }
+                else if bi == 6 { if is_wifi { "Lobsters" } else { "System" } }
+                else if bi == 7 { "Files" }
+                else { "System" }
+            let bcol: u32 = if bi == 0 { th.accent_hi } else if bi == 2 { th.warn_col } else if (is_wifi && bi >= 3 && bi <= 6) || (!is_wifi && bi == 3) { th.ok_col } else { th.text_dim }
+            draw_text_trans(bx + 7, by + 3, blbl, bcol, 1)
+        }
+    }
+
+    // Optional Row 2.5: Inline Find Bar (Ctrl+F)
+    let vy: u32 = by + 28
+    if os.web_find_open != 0 {
+        let fy: u32 = by + 26
+        Hal.fill_rounded_rect(p.cx, fy, 280, 24, 5, th.bg_void)
+        Hal.draw_rect(p.cx, fy, 280, 24, th.accent)
+        draw_text_trans(p.cx + 8, fy + 4, "Find:", th.accent_hi, 1)
+        for fi in 0..os.web_find_len {
+            if fi < 27 {
+                Hal.draw_char_trans(p.cx + 52 + fi * 8, fy + 4, Hal.mem_read(WEB_FIND_BUF + fi), th.text_main, 1)
+            }
+        }
+        let cur_fi: u32 = if os.web_find_len < 27 { os.web_find_len } else { 27 }
+        Hal.fill_rounded_rect(p.cx + 52 + cur_fi * 8, fy + 4, 2, 15, 1, th.accent_hi)
+
+        Hal.fill_rounded_rect(p.cx + 286, fy, 52, 24, 5, th.card_bg)
+        draw_text_trans(p.cx + 296, fy + 4, "Next", th.text_main, 1)
+        Hal.fill_rounded_rect(p.cx + 344, fy, 28, 24, 5, th.card_bg)
+        draw_text_trans(p.cx + 354, fy + 4, "X", th.warn_col, 1)
+        vy = by + 54
+    }
+
+    // Row 3: HTML Viewport (Normal or Reader Mode with generous margins)
+    let vx: u32 = p.cx
+    let vw: u32 = p.cw
+    let top_used: u32 = if vy >= p.cy { vy - p.cy } else { 0 }
+    let vh: u32 = if p.ch > top_used + 40 { p.ch - top_used } else { 120 }
+    let is_rd: bool = (app.web_reader_mode != 0)
+    Hal.fill_rounded_rect(vx, vy, vw, vh, 10, if is_rd { th.bg_void } else { th.card_bg })
+    Hal.draw_rect(vx, vy, vw, vh, th.border_dim)
+
+    let rd_margin: u32 = if is_rd {
+        if vw > 720 { (vw - 640) / 2 } else if vw > 200 { 44 } else { 18 }
+    } else { 18 }
+
+    if is_rd && vw > rd_margin * 2 + 40 && vh > 12 {
+        let col_x: u32 = vx + rd_margin - 16
+        let col_w: u32 = vw - (rd_margin - 16) * 2
+        Hal.fill_rounded_rect(col_x, vy + 6, col_w, vh - 12, 8, th.card_bg)
+        Hal.draw_rect(col_x, vy + 6, col_w, vh - 12, th.border_dim)
+        if col_w > 120 {
+            draw_text_trans(col_x + col_w - 64, vy + 12, "READER", th.accent_hi, 1)
+        }
+    }
+
+    let line_step: u32 = if is_rd { 24 } else { 20 }
+    let h1_step: u32 = if is_rd { 38 } else { 34 }
+
+    os.web_link_cnt = 0
+    os.web_find_hits = 0
+    let plen: u32 = os.web_page_len
+    let base_x: u32 = vx + rd_margin
+    let cx: u32 = base_x
+    let v_y: u32 = if is_rd { 22 } else { 14 }
+    let scroll_y: u32 = os.web_scroll
+    let right_pad: u32 = rd_margin + 12
+    let max_x: u32 = if vw > right_pad + 60 { vx + vw - right_pad } else if vw > 20 { vx + vw - 12 } else { vx + 16 }
+    let vis_h: u32 = if vh > 24 { vh - 22 } else { 60 }
+
+    let mode_h1: u32 = 0
+    let mode_h2: u32 = 0
+    let mode_b: u32  = 0
+    let mode_code: u32 = 0
+    let mode_quote: u32 = 0
+    let mode_skip: u32 = 0
+    let in_link: u32 = 0
+    let link_href_s: u32 = 0
+    let link_href_l: u32 = 0
+    let link_x0: u32 = 0
+    let link_vy0: u32 = 0
+    let find_hl_rem: u32 = 0
+
+    let i: u32 = 0
+    while (i < plen && v_y < scroll_y + vis_h) {
+        let ch: u32 = Hal.mem_read(WEB_PAGE_BUF + i)
+        let left_m: u32 = if mode_quote != 0 { base_x + 18 } else { base_x }
+        if ch == 60 {
+            find_hl_rem = 0
+            let close: u32 = i + 1
+            while (close < plen && Hal.mem_read(WEB_PAGE_BUF + close) != 62) { close += 1 }
+            if web_tag_match(i + 1, close, "h1") {
+                if cx > left_m { cx = left_m; v_y += line_step + 2 }
+                mode_h1 = 1
+            } else if web_tag_match(i + 1, close, "/h1") {
+                mode_h1 = 0; cx = left_m; v_y += h1_step + 2
+            } else if web_tag_match(i + 1, close, "h2") || web_tag_match(i + 1, close, "h3") {
+                if cx > left_m { cx = left_m; v_y += line_step + 2 }
+                mode_h2 = 1
+            } else if web_tag_match(i + 1, close, "/h2") || web_tag_match(i + 1, close, "/h3") {
+                mode_h2 = 0; cx = left_m; v_y += line_step + 4
+            } else if web_tag_match(i + 1, close, "blockquote") {
+                if cx > left_m { v_y += line_step }
+                mode_quote = 1; cx = base_x + 18
+            } else if web_tag_match(i + 1, close, "/blockquote") {
+                mode_quote = 0; cx = base_x; v_y += line_step + 2
+            } else if web_tag_match(i + 1, close, "p") || web_tag_match(i + 1, close, "ul") || web_tag_match(i + 1, close, "table") {
+                if cx > left_m { cx = left_m; v_y += line_step }
+            } else if web_tag_match(i + 1, close, "/p") || web_tag_match(i + 1, close, "br") || web_tag_match(i + 1, close, "/ul") || web_tag_match(i + 1, close, "/table") || web_tag_match(i + 1, close, "/tr") {
+                cx = left_m; v_y += line_step + 2
+            } else if web_tag_match(i + 1, close, "tr") {
+                if cx > left_m { cx = left_m; v_y += line_step }
+            } else if web_tag_match(i + 1, close, "td") || web_tag_match(i + 1, close, "th") {
+                if cx > left_m && cx + 24 < max_x { cx += 16 }
+                if web_tag_match(i + 1, close, "th") { mode_b = 1 }
+            } else if web_tag_match(i + 1, close, "/th") {
+                mode_b = 0
+            } else if web_tag_match(i + 1, close, "hr") {
+                if cx > left_m { cx = left_m; v_y += line_step + 2 }
+                if max_x > base_x + 16 && v_y >= scroll_y && (v_y - scroll_y) + 6 < vh {
+                    Hal.fill_rect(base_x, vy + (v_y - scroll_y) + 4, max_x - base_x, 1, th.border_dim)
+                }
+                v_y += 14
+            } else if web_tag_match(i + 1, close, "li") {
+                if cx > left_m { cx = left_m; v_y += line_step }
+                if v_y >= scroll_y && (v_y - scroll_y) + 12 < vh {
+                    Hal.fill_rounded_rect(left_m + 4, vy + (v_y - scroll_y) + 6, 5, 5, 2, th.accent)
+                }
+                cx = left_m + 16
+            } else if web_tag_match(i + 1, close, "/li") {
+                cx = left_m; v_y += line_step
+            } else if web_tag_match(i + 1, close, "b") || web_tag_match(i + 1, close, "strong") {
+                mode_b = 1
+            } else if web_tag_match(i + 1, close, "/b") || web_tag_match(i + 1, close, "/strong") {
+                mode_b = 0
+            } else if web_tag_match(i + 1, close, "style") || web_tag_match(i + 1, close, "script") || web_tag_match(i + 1, close, "title") {
+                mode_skip = 1
+            } else if web_tag_match(i + 1, close, "/style") || web_tag_match(i + 1, close, "/script") || web_tag_match(i + 1, close, "/title") {
+                mode_skip = 0
+            } else if web_tag_match(i + 1, close, "code") || web_tag_match(i + 1, close, "pre") {
+                mode_code = 1
+            } else if web_tag_match(i + 1, close, "/code") || web_tag_match(i + 1, close, "/pre") {
+                mode_code = 0
+            } else if web_tag_match(i + 1, close, "a") {
+                let k: u32 = i + 2
+                while (k + 6 < close) {
+                    if web_prefix_match(k, close, "href=") {
+                        let q: u32 = Hal.mem_read(WEB_PAGE_BUF + k + 5)
+                        if q == 34 || q == 39 {
+                            let q1: u32 = k + 6
+                            let q2: u32 = q1
+                            while (q2 < close && Hal.mem_read(WEB_PAGE_BUF + q2) != q) { q2 += 1 }
+                            link_href_s = q1
+                            link_href_l = q2 - q1
+                            in_link = 1
+                            link_x0 = cx
+                            link_vy0 = v_y
+                        }
+                        break
+                    }
+                    k += 1
+                }
+            } else if web_tag_match(i + 1, close, "/a") {
+                if in_link != 0 {
+                    if cx > link_x0 && link_vy0 >= scroll_y && (link_vy0 - scroll_y) + 18 < vh {
+                        let sy_l: u32 = vy + (link_vy0 - scroll_y)
+                        let lw: u32 = cx - link_x0
+                        Hal.fill_rect(link_x0, sy_l + 16, lw, 1, th.info_col)
+                        web_record_link(mut os, link_x0, sy_l, lw, 18, link_href_s, link_href_l)
+                    }
+                    in_link = 0
+                }
+            }
+            i = if close < plen { close + 1 } else { plen }
+        } else if mode_skip != 0 {
+            i += 1
+        } else if ch == 38 {
+            let out_c: u32 = 38
+            if web_prefix_match(i + 1, plen, "lt;") { out_c = 60; i += 4 }
+            else if web_prefix_match(i + 1, plen, "gt;") { out_c = 62; i += 4 }
+            else if web_prefix_match(i + 1, plen, "amp;") { out_c = 38; i += 5 }
+            else if web_prefix_match(i + 1, plen, "quot;") { out_c = 34; i += 6 }
+            else if web_prefix_match(i + 1, plen, "#39;") { out_c = 39; i += 5 }
+            else if web_prefix_match(i + 1, plen, "#x27;") { out_c = 39; i += 6 }
+            else if web_prefix_match(i + 1, plen, "apos;") { out_c = 39; i += 6 }
+            else if web_prefix_match(i + 1, plen, "nbsp;") { out_c = 32; i += 6 }
+            else { i += 1 }
+            let sc: u32 = if mode_h1 != 0 { 2 } else { 1 }
+            let fg: u32 = if in_link != 0 { th.info_col } else if mode_h1 != 0 || mode_h2 != 0 { th.accent_hi } else if mode_code != 0 { th.ok_col } else if mode_b != 0 { 0xFFFFFF } else { th.text_main }
+            if cx + 8 * sc > max_x {
+                if in_link != 0 && cx > link_x0 && link_vy0 >= scroll_y && (link_vy0 - scroll_y) + 18 < vh {
+                    let sy_l: u32 = vy + (link_vy0 - scroll_y)
+                    let lw: u32 = cx - link_x0
+                    Hal.fill_rect(link_x0, sy_l + 16, lw, 1, th.info_col)
+                    web_record_link(mut os, link_x0, sy_l, lw, 18, link_href_s, link_href_l)
+                }
+                cx = left_m; v_y += if mode_h1 != 0 { h1_step } else { line_step }
+                if in_link != 0 { link_x0 = cx; link_vy0 = v_y }
+            }
+            if v_y >= scroll_y && (v_y - scroll_y) + 16 * sc <= vh - 6 {
+                let sy_c: u32 = vy + (v_y - scroll_y)
+                if mode_quote != 0 && cx == left_m { Hal.fill_rect(base_x + 4, sy_c, 3, 16, th.accent) }
+                if mode_code != 0 { Hal.fill_rect(cx, sy_c, 8, 16, th.bg_void) }
+                Hal.draw_char_trans(cx, sy_c, out_c, fg, sc)
+            }
+            cx += 8 * sc
+        } else if ch == 10 {
+            find_hl_rem = 0
+            if cx > left_m {
+                if in_link != 0 && cx > link_x0 && link_vy0 >= scroll_y && (link_vy0 - scroll_y) + 18 < vh {
+                    let sy_l: u32 = vy + (link_vy0 - scroll_y)
+                    let lw: u32 = cx - link_x0
+                    Hal.fill_rect(link_x0, sy_l + 16, lw, 1, th.info_col)
+                    web_record_link(mut os, link_x0, sy_l, lw, 18, link_href_s, link_href_l)
+                }
+                cx = left_m; v_y += if mode_h1 != 0 { h1_step } else { line_step }
+                if in_link != 0 { link_x0 = cx; link_vy0 = v_y }
+            }
+            i += 1
+        } else if ch >= 32 && ch <= 126 {
+            if os.web_find_open != 0 && os.web_find_len > 0 && find_hl_rem == 0 {
+                if web_find_match_at(i, plen, os.web_find_len) {
+                    find_hl_rem = os.web_find_len
+                    os.web_find_hits += 1
+                }
+            }
+            let sc: u32 = if mode_h1 != 0 { 2 } else { 1 }
+            let fg: u32 = if find_hl_rem > 0 { 0x09090B } else if in_link != 0 { th.info_col } else if mode_h1 != 0 || mode_h2 != 0 { th.accent_hi } else if mode_code != 0 { th.ok_col } else if mode_b != 0 { 0xFFFFFF } else { th.text_main }
+            if ch != 32 && cx > left_m && (i == 0 || Hal.mem_read(WEB_PAGE_BUF + i - 1) == 32 || Hal.mem_read(WEB_PAGE_BUF + i - 1) == 62) {
+                let wl: u32 = 0
+                while (i + wl < plen && wl < 24) {
+                    let wc: u32 = Hal.mem_read(WEB_PAGE_BUF + i + wl)
+                    if wc <= 32 || wc == 60 { break }
+                    wl += 1
+                }
+                if wl > 0 && cx + wl * 8 * sc > max_x && left_m + wl * 8 * sc <= max_x {
+                    if in_link != 0 && cx > link_x0 && link_vy0 >= scroll_y && (link_vy0 - scroll_y) + 18 < vh {
+                        let sy_l: u32 = vy + (link_vy0 - scroll_y)
+                        let lw: u32 = cx - link_x0
+                        Hal.fill_rect(link_x0, sy_l + 16, lw, 1, th.info_col)
+                        web_record_link(mut os, link_x0, sy_l, lw, 18, link_href_s, link_href_l)
+                    }
+                    cx = left_m; v_y += if mode_h1 != 0 { h1_step } else { line_step }
+                    if in_link != 0 { link_x0 = cx; link_vy0 = v_y }
+                }
+            }
+            if cx + 8 * sc > max_x {
+                if in_link != 0 && cx > link_x0 && link_vy0 >= scroll_y && (link_vy0 - scroll_y) + 18 < vh {
+                    let sy_l: u32 = vy + (link_vy0 - scroll_y)
+                    let lw: u32 = cx - link_x0
+                    Hal.fill_rect(link_x0, sy_l + 16, lw, 1, th.info_col)
+                    web_record_link(mut os, link_x0, sy_l, lw, 18, link_href_s, link_href_l)
+                }
+                cx = left_m; v_y += if mode_h1 != 0 { h1_step } else { line_step }
+                if in_link != 0 { link_x0 = cx; link_vy0 = v_y }
+            }
+            if v_y >= scroll_y && (v_y - scroll_y) + 16 * sc <= vh - 6 {
+                let sy_c: u32 = vy + (v_y - scroll_y)
+                if mode_quote != 0 && cx == left_m { Hal.fill_rect(base_x + 4, sy_c, 3, 16, th.accent) }
+                if find_hl_rem > 0 { Hal.fill_rect(cx, sy_c, 8 * sc, 16 * sc, 0xF59E0B) }
+                else if mode_code != 0 { Hal.fill_rect(cx, sy_c, 8, 16, th.bg_void) }
+                Hal.draw_char_trans(cx, sy_c, ch, fg, sc)
+            }
+            if find_hl_rem > 0 { find_hl_rem -= 1 }
+            cx += 8 * sc
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+
+    if os.web_find_open != 0 && os.web_find_len > 0 {
+        let fy: u32 = by + 26
+        let fx: u32 = draw_u64_trans(p.cx + 382, fy + 4, os.web_find_hits.to_u64(), if os.web_find_hits > 0 { th.ok_col } else { th.warn_col }, 1)
+        draw_text_trans(fx + 6, fy + 4, "visible hits (Enter = Next)", th.text_dim, 1)
+    }
+
+    if vh > 36 && vw > 20 {
+        let sbx: u32 = vx + vw - 10
+        let sby: u32 = vy + 10
+        let sbh: u32 = vh - 20
+        Hal.fill_rounded_rect(sbx, sby, 5, sbh, 2, th.bg_void)
+        let thumb_h: u32 = if sbh > 48 { 40 } else { 16 }
+        let max_off: u32 = if sbh > thumb_h { sbh - thumb_h } else { 1 }
+        let clamped_s: u32 = if os.web_scroll > 8000 { 8000 } else { os.web_scroll }
+        let thumb_y: u32 = sby + (clamped_s * max_off) / 8000
+        Hal.fill_rounded_rect(sbx, thumb_y, 5, thumb_h, 2, th.accent)
+    }
+}
+
+fn draw_web_v5_pane(p: Pane, mut app: AppV2State, mut os: OsState, th: Theme) needs { Hal } {
+    draw_pane_frame(p, "BloodWeb v5", "Tabs | Reader | Ctrl+S Save", true, th)
+    draw_web_v5_body(p, mut app, mut os, th)
+}
+
+fn web_v5_handle_click(mx: u32, my: u32, p0: Pane, mut app: AppV2State, mut os: OsState) -> u32 needs { Hal } {
+    web_v5_tabs_init(mut app, os)
+    let tab_y: u32 = p0.cy
+    let ty: u32 = p0.cy + 28
+    let url_x: u32 = p0.cx + 148
+    let url_w: u32 = if p0.cw > 530 { p0.cw - 410 } else { 120 }
+    let go_x: u32 = url_x + url_w + 6
+    let by: u32 = ty + 34
+    let fy: u32 = by + 26
+
+    // Row 0: Tab strip clicks
+    if my >= tab_y && my <= tab_y + 24 {
+        let tab_x: u32 = p0.cx
+        let tab_w: u32 = 166
+        for s in 0..WEB_TABS_MAX {
+            if web_v5_tab_used(s) != 0 && tab_x + tab_w <= p0.cx + p0.cw {
+                if mx >= tab_x && mx <= tab_x + tab_w {
+                    if mx >= tab_x + tab_w - 22 {
+                        if web_v5_tab_close(mut app, mut os, s) { return V2_ACT_REDRAW_PANE }
+                    } else {
+                        if web_v5_tab_switch(mut app, mut os, s) { return V2_ACT_REDRAW_PANE }
+                    }
+                    return V2_ACT_NONE
+                }
+                tab_x += tab_w + 6
+            }
+        }
+        if app.web_tab_count < WEB_TABS_MAX && mx >= tab_x && mx <= tab_x + 28 {
+            if web_v5_tab_new(mut app, mut os) { return V2_ACT_REDRAW_PANE }
+        }
+        return V2_ACT_NONE
+    }
+
+    // Row 1: Toolbar clicks
+    if my >= ty && my <= ty + 28 {
+        if mx >= p0.cx && mx <= p0.cx + 28 {
+            if os.web_hist_idx > 0 {
+                web_hist_restore(mut os, os.web_hist_idx - 1)
+                web_v5_load_current(mut os)
+                web_v5_tab_save_current(app, os)
+                os.web_url_focus = 0
+                return V2_ACT_REDRAW_PANE
+            }
+        } else if mx >= p0.cx + 32 && mx <= p0.cx + 60 {
+            if os.web_hist_idx + 1 < os.web_hist_len {
+                web_hist_restore(mut os, os.web_hist_idx + 1)
+                web_v5_load_current(mut os)
+                web_v5_tab_save_current(app, os)
+                os.web_url_focus = 0
+                return V2_ACT_REDRAW_PANE
+            }
+        } else if mx >= p0.cx + 64 && mx <= p0.cx + 92 {
+            web_v5_load_current(mut os)
+            os.web_url_focus = 0
+            return V2_ACT_REDRAW_PANE
+        } else if mx >= p0.cx + 96 && mx <= p0.cx + 142 {
+            web_v5_navigate_str(mut app, mut os, "blood://home")
+            os.web_url_focus = 0
+            return V2_ACT_REDRAW_PANE
+        } else if mx >= url_x && mx <= url_x + url_w {
+            os.web_url_focus = 1
+            return V2_ACT_REDRAW_PANE
+        } else if mx >= go_x && mx <= go_x + 36 {
+            os.web_url_focus = 0
+            web_hist_push(mut os)
+            web_v5_load_current(mut os)
+            web_v5_tab_save_current(app, os)
+            return V2_ACT_REDRAW_PANE
+        } else if mx >= go_x + 40 && mx <= go_x + 72 {
+            app.web_reader_mode = if app.web_reader_mode == 0 { 1 } else { 0 }
+            app.pending_toast = V2_TOAST_READER_TOG
+            return V2_ACT_REDRAW_PANE
+        } else if mx >= go_x + 76 && mx <= go_x + 108 {
+            let _ = web_v5_save_page(mut app, os)
+            return V2_ACT_NONE
+        } else if mx >= go_x + 112 && mx <= go_x + 150 {
+            let bm_res: u32 = web_add_bookmark(os)
+            if bm_res == 1 { app.pending_toast = 11 }
+            else if bm_res == 2 { app.pending_toast = 12 }
+            return V2_ACT_NONE
+        } else if mx >= go_x + 154 && mx <= go_x + 196 {
+            os.web_find_open = if os.web_find_open == 0 { 1 } else { 0 }
+            os.web_url_focus = 0
+            return V2_ACT_REDRAW_PANE
+        } else if mx >= go_x + 200 && mx <= go_x + 226 {
+            os.web_scroll = if os.web_scroll >= 80 { os.web_scroll - 80 } else { 0 }
+            return V2_ACT_REDRAW_PANE
+        } else if mx >= go_x + 230 && mx <= go_x + 256 {
+            if os.web_scroll + 80 <= 8000 { os.web_scroll += 80 }
+            return V2_ACT_REDRAW_PANE
+        }
+        return V2_ACT_NONE
+    }
+
+    // Row 2: Bookmarks bar clicks
+    if my >= by && my <= by + 22 && mx >= p0.cx && mx < p0.cx + 9 * 92 {
+        let bi: u32 = (mx - p0.cx) / 92
+        let is_wifi: bool = Hal.net_is_wifi() != 0
+        let bm_max: u32 = if is_wifi { 9 } else { 7 }
+        if bi < bm_max && (mx - p0.cx) % 92 <= 86 && p0.cx + bi * 92 + 86 <= p0.cx + p0.cw {
+            if bi == 0 { web_v5_navigate_str(mut app, mut os, "blood://news") }
+            else if bi == 1 { web_v5_navigate_str(mut app, mut os, "blood://home") }
+            else if bi == 2 { web_v5_navigate_str(mut app, mut os, "blood://bookmarks") }
+            else if bi == 3 { if is_wifi { web_v5_navigate_str(mut app, mut os, "https://news.ycombinator.com") } else { web_v5_navigate_str(mut app, mut os, "http://info.cern.ch") } }
+            else if bi == 4 { if is_wifi { web_v5_navigate_str(mut app, mut os, "http://68k.news") } else { web_v5_navigate_str(mut app, mut os, "file://index.html") } }
+            else if bi == 5 { if is_wifi { web_v5_navigate_str(mut app, mut os, "https://en.m.wikipedia.org/wiki/Operating_system") } else { web_v5_navigate_str(mut app, mut os, "blood://files") } }
+            else if bi == 6 { if is_wifi { web_v5_navigate_str(mut app, mut os, "https://lobste.rs") } else { web_v5_navigate_str(mut app, mut os, "blood://sys") } }
+            else if bi == 7 { web_v5_navigate_str(mut app, mut os, "blood://files") }
+            else { web_v5_navigate_str(mut app, mut os, "blood://sys") }
+            os.web_url_focus = 0
+            return V2_ACT_REDRAW_PANE
+        }
+        return V2_ACT_NONE
+    }
+
+    // Row 2.5: Find bar clicks
+    if os.web_find_open != 0 && my >= fy && my <= fy + 24 {
+        if mx >= p0.cx + 286 && mx <= p0.cx + 338 {
+            web_find_jump_next(mut os, p0.cw)
+            return V2_ACT_REDRAW_PANE
+        } else if mx >= p0.cx + 344 && mx <= p0.cx + 372 {
+            os.web_find_open = 0
+            return V2_ACT_REDRAW_PANE
+        }
+        os.web_url_focus = 0
+        return V2_ACT_REDRAW_PANE
+    }
+
+    // Clickable HTML links
+    let redrawn: bool = false
+    if os.web_url_focus != 0 { os.web_url_focus = 0; redrawn = true }
+    let hit: u32 = 99
+    for li in 0..os.web_link_cnt {
+        let base: u32 = WEB_LINKS_BASE + li * 128
+        let lx: u32 = Hal.mem_read(base + 0) | (Hal.mem_read(base + 1) << 8)
+        let ly: u32 = Hal.mem_read(base + 2) | (Hal.mem_read(base + 3) << 8)
+        let lw: u32 = Hal.mem_read(base + 4) | (Hal.mem_read(base + 5) << 8)
+        let lh: u32 = Hal.mem_read(base + 6) | (Hal.mem_read(base + 7) << 8)
+        if mx >= lx && mx <= lx + lw && my >= ly && my <= ly + lh {
+            hit = li
+        }
+    }
+    if hit < os.web_link_cnt {
+        let base: u32 = WEB_LINKS_BASE + hit * 128
+        let raw_ul: u32 = Hal.mem_read(base + 8)
+        let ulen: u32 = if raw_ul > WEB_URL_MAX { WEB_URL_MAX } else { raw_ul }
+        let has_scheme: bool = false
+        let si: u32 = 0
+        while (si + 2 < ulen) {
+            let sc_b: u32 = Hal.mem_read(base + 9 + si)
+            if sc_b == 47 || sc_b == 63 || sc_b == 35 { break }
+            if si >= 1 && sc_b == 58 && Hal.mem_read(base + 10 + si) == 47 && Hal.mem_read(base + 11 + si) == 47 {
+                has_scheme = true
+                break
+            }
+            si += 1
+        }
+        if has_scheme {
+            for ui in 0..ulen { Hal.mem_write(WEB_URL_BUF + ui, Hal.mem_read(base + 9 + ui)) }
+            os.web_url_len = ulen
+        } else if ulen >= 2 && Hal.mem_read(base + 9) == 47 && Hal.mem_read(base + 10) == 47 {
+            let pfx: str = "https:"
+            let out_l: u32 = 0
+            for pi in 0..6 { Hal.mem_write(WEB_TMP_URL + out_l, pfx.byte(pi).to_u32()); out_l += 1 }
+            for ui in 0..ulen { if out_l < WEB_URL_MAX { Hal.mem_write(WEB_TMP_URL + out_l, Hal.mem_read(base + 9 + ui)); out_l += 1 } }
+            for ui in 0..out_l { Hal.mem_write(WEB_URL_BUF + ui, Hal.mem_read(WEB_TMP_URL + ui)) }
+            os.web_url_len = out_l
+        } else if ulen >= 1 && (web_url_starts(os, "http://") || web_url_starts(os, "https://")) {
+            let h_end: u32 = if web_url_starts(os, "https://") { 8 } else { 7 }
+            while (h_end < os.web_url_len && Hal.mem_read(WEB_URL_BUF + h_end) != 47) { h_end += 1 }
+            let out_l: u32 = 0
+            for hi in 0..h_end { if out_l < WEB_URL_MAX { Hal.mem_write(WEB_TMP_URL + out_l, Hal.mem_read(WEB_URL_BUF + hi)); out_l += 1 } }
+            if Hal.mem_read(base + 9) != 47 && out_l < WEB_URL_MAX { Hal.mem_write(WEB_TMP_URL + out_l, 47); out_l += 1 }
+            for ui in 0..ulen { if out_l < WEB_URL_MAX { Hal.mem_write(WEB_TMP_URL + out_l, Hal.mem_read(base + 9 + ui)); out_l += 1 } }
+            for ui in 0..out_l { Hal.mem_write(WEB_URL_BUF + ui, Hal.mem_read(WEB_TMP_URL + ui)) }
+            os.web_url_len = out_l
+        } else {
+            for ui in 0..ulen { Hal.mem_write(WEB_URL_BUF + ui, Hal.mem_read(base + 9 + ui)) }
+            os.web_url_len = ulen
+        }
+        web_hist_push(mut os)
+        web_v5_load_current(mut os)
+        web_v5_tab_save_current(app, os)
+        return V2_ACT_REDRAW_PANE
+    }
+    if redrawn { V2_ACT_REDRAW_PANE } else { V2_ACT_NONE }
+}
+
+fn web_v5_handle_key(key: u32, p0: Pane, mut app: AppV2State, mut os: OsState) -> u32 needs { Hal } {
+    web_v5_tabs_init(mut app, os)
+    if key == V2_KEY_CTRL_T {
+        if web_v5_tab_new(mut app, mut os) { return V2_ACT_REDRAW_PANE }
+        return V2_ACT_NONE
+    }
+    if key == V2_KEY_CTRL_W {
+        if web_v5_tab_close(mut app, mut os, app.web_tab_cur) { return V2_ACT_REDRAW_PANE }
+        return V2_ACT_NONE
+    }
+    if key == KEY_CTRL_S {
+        let _ = web_v5_save_page(mut app, os)
+        return V2_ACT_NONE
+    }
+    if key == KEY_CTRL_L {
+        os.web_url_focus = 1
+        return V2_ACT_REDRAW_PANE
+    }
+    if key == KEY_CTRL_F {
+        os.web_find_open = if os.web_find_open == 0 { 1 } else { 0 }
+        os.web_url_focus = 0
+        return V2_ACT_REDRAW_PANE
+    }
+    if key == KEY_CTRL_D {
+        let bm_res: u32 = web_add_bookmark(os)
+        if bm_res == 1 { app.pending_toast = 11 }
+        else if bm_res == 2 { app.pending_toast = 12 }
+        return V2_ACT_NONE
+    }
+    if key == KEY_CTRL_R {
+        os.web_url_focus = 0
+        web_v5_load_current(mut os)
+        return V2_ACT_REDRAW_PANE
+    }
+
+    if os.web_url_focus != 0 {
+        if key == 10 {
+            os.web_url_focus = 0
+            web_hist_push(mut os)
+            web_v5_load_current(mut os)
+            web_v5_tab_save_current(app, os)
+            return V2_ACT_REDRAW_PANE
+        } else if key == 27 {
+            os.web_url_focus = 0
+            return V2_ACT_REDRAW_PANE
+        } else if key == 8 {
+            if os.web_url_len > 0 {
+                os.web_url_len -= 1
+                return V2_ACT_REDRAW_PANE
+            }
+        } else if key == KEY_CTRL_V {
+            for ci in 0..os.clip_len {
+                let ch: u32 = Hal.mem_read(CLIP_BUF + ci)
+                if ch >= 32 && ch <= 126 && os.web_url_len < WEB_URL_MAX {
+                    Hal.mem_write(WEB_URL_BUF + os.web_url_len, ch)
+                    os.web_url_len += 1
+                }
+            }
+            return V2_ACT_REDRAW_PANE
+        } else if key >= 32 && key <= 126 {
+            if os.web_url_len < WEB_URL_MAX {
+                Hal.mem_write(WEB_URL_BUF + os.web_url_len, key)
+                os.web_url_len += 1
+                return V2_ACT_REDRAW_PANE
+            }
+        }
+        return V2_ACT_NONE
+    }
+
+    if os.web_find_open != 0 {
+        if key == 27 {
+            os.web_find_open = 0
+            return V2_ACT_REDRAW_PANE
+        } else if key == 10 {
+            web_find_jump_next(mut os, p0.cw)
+            return V2_ACT_REDRAW_PANE
+        } else if key == 8 {
+            if os.web_find_len > 0 {
+                os.web_find_len -= 1
+                return V2_ACT_REDRAW_PANE
+            }
+        } else if key >= 32 && key <= 126 {
+            if os.web_find_len < WEB_FIND_MAX {
+                Hal.mem_write(WEB_FIND_BUF + os.web_find_len, key)
+                os.web_find_len += 1
+                return V2_ACT_REDRAW_PANE
+            }
+        }
+        return V2_ACT_NONE
+    }
+
+    if key == KEY_UP || key == KEY_PGUP {
+        let step: u32 = if key == KEY_PGUP { 140 } else { 50 }
+        os.web_scroll = if os.web_scroll >= step { os.web_scroll - step } else { 0 }
+        return V2_ACT_REDRAW_PANE
+    } else if key == KEY_DOWN || key == KEY_PGDN || key == 32 {
+        let step: u32 = if key == KEY_PGDN || key == 32 { 140 } else { 50 }
+        if os.web_scroll + step <= 8000 { os.web_scroll += step }
+        return V2_ACT_REDRAW_PANE
+    } else if key == 8 {
+        if os.web_hist_idx > 0 {
+            web_hist_restore(mut os, os.web_hist_idx - 1)
+            web_v5_load_current(mut os)
+            web_v5_tab_save_current(app, os)
+            return V2_ACT_REDRAW_PANE
+        }
+    }
+    V2_ACT_NONE
+}
+
+// ============================================================================
+// 4. Tasks & Pomodoro (Workspace 4 / F4 TOOL)
+//    - Persistent quick tasks viewer/toggle backed by `tasks.txt` in BloodFS
+//    - 25-min Pomodoro preset button with 4-note audio chime on completion
+//    - Fits cleanly inside both 1024x768 and 1366x768 (p1.ch = 634)
+// ============================================================================
+
+fn tasks_v2_ensure_file() -> u32 needs { Hal } {
+    let fid: u32 = fs_find_str("tasks.txt")
+    if fid < FS_MAX_FILES { return fid }
+    fs_create_str("tasks.txt", "[ ] Explore BloodOS v2.0 features\n[ ] Try BloodScript v2 variables\n[ ] Test BloodWeb tabs & Reader\n[x] Boot zero-heap BloodOS kernel\n")
+}
+
+fn tasks_v2_count(fid: u32) -> u32 needs { Hal } {
+    if fid >= FS_MAX_FILES || fs_used(fid) == 0 { return 0 }
+    let sz: u32 = fs_size(fid)
+    let cnt: u32 = 0
+    let pos: u32 = 0
+    while (pos < sz) {
+        let le: u32 = pos
+        while (le < sz && fs_data_read(fid, le) != 10) { le += 1 }
+        if le > pos { cnt += 1 }
+        pos = if le < sz { le + 1 } else { sz }
+    }
+    cnt
+}
+
+fn tasks_v2_done_count(fid: u32) -> u32 needs { Hal } {
+    if fid >= FS_MAX_FILES || fs_used(fid) == 0 { return 0 }
+    let sz: u32 = fs_size(fid)
+    let done: u32 = 0
+    let pos: u32 = 0
+    while (pos < sz) {
+        let le: u32 = pos
+        while (le < sz && fs_data_read(fid, le) != 10) { le += 1 }
+        if le >= pos + 3 && fs_data_read(fid, pos) == 91 && fs_data_read(fid, pos + 2) == 93 {
+            let m: u32 = fs_data_read(fid, pos + 1)
+            if m == 120 || m == 88 { done += 1 }
+        }
+        pos = if le < sz { le + 1 } else { sz }
+    }
+    done
+}
+
+fn tasks_v2_toggle_index(fid: u32, target_idx: u32, theme_id: u32) -> bool needs { Hal } {
+    if fid >= FS_MAX_FILES || fs_used(fid) == 0 { return false }
+    let sz: u32 = fs_size(fid)
+    let idx: u32 = 0
+    let pos: u32 = 0
+    while (pos < sz) {
+        let le: u32 = pos
+        while (le < sz && fs_data_read(fid, le) != 10) { le += 1 }
+        if le > pos {
+            if idx == target_idx {
+                if le >= pos + 3 && fs_data_read(fid, pos) == 91 && fs_data_read(fid, pos + 2) == 93 {
+                    let m: u32 = fs_data_read(fid, pos + 1)
+                    fs_data_write(fid, pos + 1, if m == 120 || m == 88 { 32 } else { 120 })
+                } else if sz + 4 <= FS_FILE_CAP {
+                    let k: u32 = sz
+                    while (k > pos) {
+                        fs_data_write(fid, k + 3, fs_data_read(fid, k - 1))
+                        k -= 1
+                    }
+                    fs_data_write(fid, pos + 0, 91)  // '['
+                    fs_data_write(fid, pos + 1, 120) // 'x'
+                    fs_data_write(fid, pos + 2, 93)  // ']'
+                    fs_data_write(fid, pos + 3, 32)  // ' '
+                    fs_set_size(fid, sz + 4)
+                }
+                let _ = Hal.disk_save(theme_id)
+                return true
+            }
+            idx += 1
+        }
+        pos = if le < sz { le + 1 } else { sz }
+    }
+    false
+}
+
+fn tasks_v2_add_from_cmd(start: u32, len: u32, theme_id: u32) -> bool needs { Hal } {
+    if len == 0 { return false }
+    let fid: u32 = tasks_v2_ensure_file()
+    if fid >= FS_MAX_FILES || fs_used(fid) == 0 { return false }
+    let sz: u32 = fs_size(fid)
+    let need_nl: u32 = if sz > 0 && fs_data_read(fid, sz - 1) != 10 { 1 } else { 0 }
+    if sz + need_nl + 4 + len + 1 > FS_FILE_CAP { return false }
+    if need_nl != 0 {
+        fs_data_write(fid, sz, 10)
+        sz += 1
+    }
+    fs_data_write(fid, sz + 0, 91) // '['
+    fs_data_write(fid, sz + 1, 32) // ' '
+    fs_data_write(fid, sz + 2, 93) // ']'
+    fs_data_write(fid, sz + 3, 32) // ' '
+    for i in 0..len {
+        fs_data_write(fid, sz + 4 + i, Hal.mem_read(CMD_BUF + start + i))
+    }
+    fs_data_write(fid, sz + 4 + len, 10)
+    fs_set_size(fid, sz + 4 + len + 1)
+    let _ = Hal.disk_save(theme_id)
+    true
+}
+
+// 1 Hz tick update for Pomodoro countdown (call from main loop's 1 Hz block).
+// Returns true if Pomodoro timer UI needs redraw.
+fn app_v2_tick_1hz(mut app: AppV2State) -> bool needs { Hal } {
+    let dirty: bool = false
+    if app.pomo_done_flash > 0 {
+        app.pomo_done_flash -= 1
+        dirty = true
+    }
+    if app.pomo_mode != 0 && app.pomo_running != 0 {
+        if app.pomo_secs > 0 {
+            app.pomo_secs -= 1
+            dirty = true
+        }
+        if app.pomo_secs == 0 {
+            app.pomo_running = 0
+            app.pomo_done_flash = 10
+            app.pending_toast = V2_TOAST_POMO_DONE
+            v2_play_pomo_chime()
+            dirty = true
+        }
+    }
+    dirty
+}
+
+// Enhanced Workspace 4 right pane: RTC Clock + Brightness, Stopwatch/25m Pomodoro,
+// compact Monthly Calendar, and Persistent Quick Tasks card (`tasks.txt`).
+fn draw_clock_v2_body(p: Pane, app: AppV2State, os: OsState, th: Theme) needs { Hal } {
+    // Card 1: RTC Clock, Timezone & Brightness Slider (p.cy + 6 .. p.cy + 168)
+    Hal.fill_rounded_rect(p.cx, p.cy + 6, p.cw, 162, 10, th.card_bg)
+    Hal.draw_rect(p.cx, p.cy + 6, p.cw, 162, th.border_dim)
+    draw_text_trans(p.cx + 16, p.cy + 16, "HARDWARE RTC CLOCK & DISPLAY", th.accent_hi, 1)
+
+    let tx: u32 = p.cx + 24
+    let ty: u32 = p.cy + 40
+    let x1: u32 = draw_2digit_trans(tx, ty, local_hour(), th.text_main, 3)
+    Hal.draw_char_trans(x1, ty, 58, th.accent, 3)
+    let x2: u32 = draw_2digit_trans(x1 + 24, ty, Hal.rtc_min(), th.text_main, 3)
+    Hal.draw_char_trans(x2, ty, 58, th.accent, 3)
+    let _ = draw_2digit_trans(x2 + 24, ty, Hal.rtc_sec(), th.text_dim, 3)
+
+    // Timezone controls: [-] [UTC+1] [+]
+    Hal.fill_rounded_rect(p.cx + 24, p.cy + 100, 28, 24, 6, th.win_title)
+    draw_text_trans(p.cx + 34, p.cy + 104, "-", th.accent_hi, 1)
+    Hal.fill_rounded_rect(p.cx + 56, p.cy + 100, 68, 24, 6, th.bg_void)
+    let _ = draw_tz_label(p.cx + 64, p.cy + 104, th.ok_col)
+    Hal.fill_rounded_rect(p.cx + 128, p.cy + 100, 28, 24, 6, th.win_title)
+    draw_text_trans(p.cx + 138, p.cy + 104, "+", th.accent_hi, 1)
+
+    // Brightness Slider (20%..100%)
+    let br: u32 = Hal.get_brightness()
+    draw_text_trans(p.cx + 24, p.cy + 138, "Brightness", th.text_dim, 1)
+    let sl_x: u32 = p.cx + 114
+    let sl_w: u32 = if p.cw > 200 { p.cw - 178 } else { 80 }
+    Hal.fill_rounded_rect(sl_x, p.cy + 141, sl_w, 10, 5, th.bg_void)
+    let fill_w: u32 = if br >= 20 { ((br - 20) * sl_w) / 80 } else { 0 }
+    if fill_w > 6 { Hal.fill_rounded_rect(sl_x, p.cy + 141, fill_w, 10, 5, th.accent) }
+    let knob_x: u32 = if fill_w > 6 { sl_x + fill_w - 6 } else { sl_x }
+    Hal.fill_rounded_rect(knob_x, p.cy + 137, 12, 18, 4, th.accent_hi)
+    let bp: u32 = draw_u64_trans(sl_x + sl_w + 10, p.cy + 138, br.to_u64(), th.warn_col, 1)
+    draw_text_trans(bp, p.cy + 138, "%", th.text_dim, 1)
+
+    // Card 2: Stopwatch & 25-min Pomodoro Timer (p.cy + 178 .. p.cy + 296)
+    let sy: u32 = p.cy + 178
+    if p.ch >= 302 {
+        Hal.fill_rounded_rect(p.cx, sy, p.cw, 118, 10, th.card_bg)
+        Hal.draw_rect(p.cx, sy, p.cw, 118, if app.pomo_done_flash > 0 { th.ok_col } else { th.border_dim })
+        let is_pomo: bool = (app.pomo_mode != 0)
+        draw_text_trans(p.cx + 16, sy + 10, if is_pomo { "POMODORO  (25m Focus Timer)" } else { "STOPWATCH  (Space | R reset)" }, th.accent_hi, 1)
+
+        let disp_s: u32 = if is_pomo { app.pomo_secs } else { os.sw_secs }
+        let is_run: bool = if is_pomo { app.pomo_running != 0 } else { os.sw_running != 0 }
+        let mins: u32 = (disp_s / 60) % 100
+        let secs: u32 = disp_s % 60
+        let s1: u32 = draw_2digit_trans(p.cx + 20, sy + 34, mins, th.text_main, 3)
+        Hal.draw_char_trans(s1, sy + 34, 58, if is_run { th.ok_col } else { th.text_dim }, 3)
+        let s2: u32 = draw_2digit_trans(s1 + 24, sy + 34, secs, th.text_main, 3)
+        if app.pomo_done_flash > 0 && p.cw > 290 {
+            draw_text_trans(s2 + 16, sy + 46, "DONE! Break!", th.ok_col, 1)
+        } else if is_pomo && p.cw > 280 {
+            draw_text_trans(s2 + 16, sy + 46, if is_run { "FOCUS" } else { "PAUSED" }, if is_run { th.ok_col } else { th.warn_col }, 1)
+        }
+
+        // Buttons: [Start/Pause] [Reset] [25m Pomo] [SW]
+        Hal.fill_rounded_rect(p.cx + 20, sy + 86, 82, 24, 6, if is_run { th.pill_act } else { th.accent })
+        draw_text_trans(p.cx + 36, sy + 90, if is_run { "Pause" } else { "Start" }, 0xFFFFFF, 1)
+        Hal.fill_rounded_rect(p.cx + 108, sy + 86, 68, 24, 6, th.win_title)
+        draw_text_trans(p.cx + 122, sy + 90, "Reset", th.text_main, 1)
+        if p.cw > 296 {
+            Hal.fill_rounded_rect(p.cx + 182, sy + 86, 96, 24, 6, if is_pomo { th.accent } else { th.pill_act })
+            draw_text_trans(p.cx + 194, sy + 90, "25m Pomo", if is_pomo { 0xFFFFFF } else { th.accent_hi }, 1)
+        }
+        if p.cw > 346 {
+            Hal.fill_rounded_rect(p.cx + 284, sy + 86, 44, 24, 6, if !is_pomo { th.pill_act } else { th.win_title })
+            draw_text_trans(p.cx + 298, sy + 90, "SW", if !is_pomo { th.accent_hi } else { th.text_dim }, 1)
+        }
+    }
+
+    // Card 3: Compact Monthly RTC Calendar (p.cy + 306 .. p.cy + 492)
+    let cy_cal: u32 = p.cy + 306
+    if p.ch >= 496 {
+        Hal.fill_rounded_rect(p.cx, cy_cal, p.cw, 186, 10, th.card_bg)
+        Hal.draw_rect(p.cx, cy_cal, p.cw, 186, th.border_dim)
+        let yr: u32 = Hal.rtc_year()
+        let mo: u32 = Hal.rtc_month()
+        let today: u32 = Hal.rtc_day()
+        draw_text_trans(p.cx + 16, cy_cal + 10, "CALENDAR  ", th.accent_hi, 1)
+        let yx: u32 = draw_u64_trans(p.cx + 96, cy_cal + 10, yr.to_u64(), th.text_main, 1)
+        Hal.draw_char_trans(yx, cy_cal + 10, 45, th.text_dim, 1)
+        let _ = draw_2digit_trans(yx + 8, cy_cal + 10, mo, th.text_main, 1)
+
+        draw_text_trans(p.cx + 20, cy_cal + 32, "Su   Mo   Tu   We   Th   Fr   Sa", th.text_dim, 1)
+        let first_d: u32 = cal_first_dow(yr, mo)
+        let ndays: u32 = cal_days_in_month(yr, mo)
+        for d in 1..(ndays + 1) {
+            let cell: u32 = first_d + d - 1
+            let row: u32 = cell / 7
+            let col: u32 = cell % 7
+            if row < 6 {
+                let dx: u32 = p.cx + 18 + col * 40
+                let dy: u32 = cy_cal + 52 + row * 21
+                if d == today {
+                    Hal.fill_rounded_rect(dx - 4, dy - 2, 26, 19, 5, th.accent)
+                    let _ = draw_2digit_trans(dx, dy, d, 0xFFFFFF, 1)
+                } else {
+                    let _ = draw_2digit_trans(dx, dy, d, th.text_main, 1)
+                }
+            }
+        }
+    }
+
+    // Card 4: Persistent Quick Tasks Viewer/Toggle (`tasks.txt`) (p.cy + 502 .. p.cy + 630)
+    let ty_card: u32 = p.cy + 502
+    if p.ch >= 596 {
+        let card_h: u32 = if p.ch > 506 { p.ch - 506 } else { 90 }
+        let clamped_h: u32 = if card_h > 132 { 132 } else { card_h }
+        Hal.fill_rounded_rect(p.cx, ty_card, p.cw, clamped_h, 10, th.card_bg)
+        Hal.draw_rect(p.cx, ty_card, p.cw, clamped_h, th.border_dim)
+
+        let fid: u32 = tasks_v2_ensure_file()
+        let total_t: u32 = tasks_v2_count(fid)
+        let done_t: u32 = tasks_v2_done_count(fid)
+
+        draw_text_trans(p.cx + 16, ty_card + 8, "QUICK TASKS (tasks.txt)", th.accent_hi, 1)
+        if p.cw > 310 {
+            let dx_c: u32 = draw_u64_trans(p.cx + 216, ty_card + 8, done_t.to_u64(), th.ok_col, 1)
+            Hal.draw_char_trans(dx_c, ty_card + 8, 47, th.text_dim, 1)
+            let dx_t: u32 = draw_u64_trans(dx_c + 8, ty_card + 8, total_t.to_u64(), th.text_main, 1)
+            draw_text_trans(dx_t + 4, ty_card + 8, "done", th.text_dim, 1)
+        }
+        // Scroll buttons [^] [v] when more than 4 tasks exist
+        if p.cw > 360 {
+            Hal.fill_rounded_rect(p.cx + p.cw - 60, ty_card + 5, 24, 20, 4, th.win_title)
+            draw_text_trans(p.cx + p.cw - 52, ty_card + 7, "^", if app.tasks_scroll > 0 { th.text_main } else { th.text_dim }, 1)
+            Hal.fill_rounded_rect(p.cx + p.cw - 32, ty_card + 5, 24, 20, 4, th.win_title)
+            draw_text_trans(p.cx + p.cw - 24, ty_card + 7, "v", if app.tasks_scroll + 4 < total_t { th.text_main } else { th.text_dim }, 1)
+        }
+
+        if fid < FS_MAX_FILES && fs_used(fid) != 0 && p.cw > 40 {
+            let sz: u32 = fs_size(fid)
+            let vis_rows: u32 = if clamped_h > 36 { (clamped_h - 32) / 23 } else { 2 }
+            if vis_rows > 4 { vis_rows = 4 }
+            let eff_scroll: u32 = if app.tasks_scroll < total_t { app.tasks_scroll } else { 0 }
+            let idx: u32 = 0
+            let drawn: u32 = 0
+            let pos: u32 = 0
+            let max_chars: u32 = if p.cw > 84 { (p.cw - 76) / 8 } else { 14 }
+            while (pos < sz && drawn < vis_rows) {
+                let le: u32 = pos
+                while (le < sz && fs_data_read(fid, le) != 10) { le += 1 }
+                if le > pos {
+                    if idx >= eff_scroll {
+                        let ry: u32 = ty_card + 32 + drawn * 23
+                        let is_done: bool = false
+                        let text_s: u32 = pos
+                        if le >= pos + 3 && fs_data_read(fid, pos) == 91 && fs_data_read(fid, pos + 2) == 93 {
+                            let m: u32 = fs_data_read(fid, pos + 1)
+                            is_done = (m == 120 || m == 88)
+                            text_s = pos + 3
+                            if text_s < le && fs_data_read(fid, text_s) == 32 { text_s += 1 }
+                        }
+                        Hal.fill_rounded_rect(p.cx + 12, ry, p.cw - 24, 20, 5, th.bg_void)
+                        Hal.fill_rounded_rect(p.cx + 16, ry + 2, 16, 16, 4, if is_done { th.ok_col } else { th.win_title })
+                        if is_done {
+                            draw_text_trans(p.cx + 20, ry + 2, "x", 0x09090B, 1)
+                        }
+                        let tlen: u32 = if le >= text_s { le - text_s } else { 0 }
+                        let lim: u32 = if tlen > max_chars { max_chars } else { tlen }
+                        let tcol: u32 = if is_done { th.text_dim } else { th.text_main }
+                        for ci in 0..lim {
+                            let tc: u32 = fs_data_read(fid, text_s + ci)
+                            if tc >= 32 && tc <= 126 {
+                                Hal.draw_char_trans(p.cx + 40 + ci * 8, ry + 2, tc, tcol, 1)
+                            }
+                        }
+                        drawn += 1
+                    }
+                    idx += 1
+                }
+                pos = if le < sz { le + 1 } else { sz }
+            }
+            if total_t == 0 {
+                draw_text_trans(p.cx + 16, ty_card + 38, "Empty tasks.txt. Edit in F2!", th.text_dim, 1)
+            }
+        }
+    }
+}
+
+fn draw_clock_v2_pane(p: Pane, focused: bool, app: AppV2State, os: OsState, th: Theme) needs { Hal } {
+    draw_pane_frame(p, "Clock, Pomodoro & Tasks", "RTC | 25m Pomo | tasks.txt", focused, th)
+    draw_clock_v2_body(p, app, os, th)
+}
+
+fn clock_v2_handle_click(mx: u32, my: u32, p1: Pane, mut app: AppV2State, mut os: OsState) -> u32 needs { Hal } {
+    // Card 1: Timezone controls
+    if my >= p1.cy + 100 && my <= p1.cy + 124 {
+        let tz_now: u32 = Hal.get_tz()
+        if mx >= p1.cx + 24 && mx <= p1.cx + 52 && tz_now > 0 {
+            Hal.set_tz(tz_now - 1)
+            app.pending_toast = 6
+            return V2_ACT_REDRAW_BAR_PANE
+        } else if mx >= p1.cx + 128 && mx <= p1.cx + 156 && tz_now < 26 {
+            Hal.set_tz(tz_now + 1)
+            app.pending_toast = 6
+            return V2_ACT_REDRAW_BAR_PANE
+        }
+    }
+
+    // Card 1: Brightness slider
+    if my >= p1.cy + 132 && my <= p1.cy + 160 {
+        let sl_x: u32 = p1.cx + 114
+        let sl_w: u32 = if p1.cw > 200 { p1.cw - 178 } else { 80 }
+        if mx >= sl_x && mx <= sl_x + sl_w && sl_w > 0 {
+            let pct: u32 = 20 + (((mx - sl_x) * 80) / sl_w)
+            Hal.set_brightness(pct)
+            app.pending_toast = 5
+            return V2_ACT_REDRAW_PANE
+        }
+    }
+
+    // Card 2: Stopwatch & 25m Pomodoro buttons
+    if p1.ch >= 302 {
+        let sy: u32 = p1.cy + 178
+        if my >= sy + 86 && my <= sy + 110 {
+            if mx >= p1.cx + 20 && mx <= p1.cx + 102 {
+                if app.pomo_mode != 0 {
+                    if app.pomo_secs == 0 { app.pomo_secs = POMO_DEFAULT_SECS }
+                    app.pomo_running = if app.pomo_running == 0 { 1 } else { 0 }
+                    app.pomo_done_flash = 0
+                } else {
+                    os.sw_running = if os.sw_running == 0 { 1 } else { 0 }
+                }
+                return V2_ACT_REDRAW_PANE
+            } else if mx >= p1.cx + 108 && mx <= p1.cx + 176 {
+                if app.pomo_mode != 0 {
+                    app.pomo_running = 0
+                    app.pomo_secs = POMO_DEFAULT_SECS
+                    app.pomo_done_flash = 0
+                } else {
+                    os.sw_running = 0
+                    os.sw_secs = 0
+                }
+                return V2_ACT_REDRAW_PANE
+            } else if p1.cw > 296 && mx >= p1.cx + 182 && mx <= p1.cx + 278 {
+                // 25-min Pomodoro preset button: sets 25:00 and starts immediately!
+                app.pomo_mode = 1
+                app.pomo_secs = POMO_DEFAULT_SECS
+                app.pomo_running = 1
+                app.pomo_done_flash = 0
+                v2_play_chime_note(660, 60)
+                return V2_ACT_REDRAW_PANE
+            } else if p1.cw > 346 && mx >= p1.cx + 284 && mx <= p1.cx + 328 {
+                app.pomo_mode = 0
+                app.pomo_running = 0
+                app.pomo_done_flash = 0
+                return V2_ACT_REDRAW_PANE
+            }
+        }
+    }
+
+    // Card 4: Quick Tasks scroll & checkbox toggle clicks
+    let ty_card: u32 = p1.cy + 502
+    if p1.ch >= 596 && my >= ty_card && my < p1.cy + p1.ch {
+        let card_h: u32 = if p1.ch > 506 { p1.ch - 506 } else { 90 }
+        let clamped_h: u32 = if card_h > 132 { 132 } else { card_h }
+        if my >= ty_card + clamped_h { return V2_ACT_NONE }
+        let fid: u32 = tasks_v2_ensure_file()
+        let total_t: u32 = tasks_v2_count(fid)
+        if app.tasks_scroll >= total_t { app.tasks_scroll = 0 }
+        if p1.cw > 360 && my >= ty_card + 5 && my <= ty_card + 25 {
+            if mx >= p1.cx + p1.cw - 60 && mx <= p1.cx + p1.cw - 36 {
+                if app.tasks_scroll > 0 { app.tasks_scroll -= 1; return V2_ACT_REDRAW_PANE }
+                return V2_ACT_NONE
+            } else if mx >= p1.cx + p1.cw - 32 && mx <= p1.cx + p1.cw - 8 {
+                if app.tasks_scroll + 4 < total_t { app.tasks_scroll += 1; return V2_ACT_REDRAW_PANE }
+                return V2_ACT_NONE
+            }
+        }
+        if p1.cw > 40 && my >= ty_card + 32 && mx >= p1.cx + 12 && mx <= p1.cx + p1.cw - 12 {
+            let vis_rows: u32 = if clamped_h > 36 { (clamped_h - 32) / 23 } else { 2 }
+            if vis_rows > 4 { vis_rows = 4 }
+            let row: u32 = (my - (ty_card + 32)) / 23
+            if row < vis_rows {
+                let target_idx: u32 = app.tasks_scroll + row
+                if target_idx < total_t && tasks_v2_toggle_index(fid, target_idx, os.theme_id) {
+                    app.pending_toast = V2_TOAST_TASK_SAVED
+                    return V2_ACT_REDRAW_PANE
+                }
+            }
+        }
+    }
+    V2_ACT_NONE
+}
+
+fn clock_v2_handle_key(key: u32, mut app: AppV2State, mut os: OsState) -> u32 needs { Hal } {
+    if key == 32 { // Space: start/pause active timer
+        if app.pomo_mode != 0 {
+            if app.pomo_secs == 0 { app.pomo_secs = POMO_DEFAULT_SECS }
+            app.pomo_running = if app.pomo_running == 0 { 1 } else { 0 }
+            app.pomo_done_flash = 0
+        } else {
+            os.sw_running = if os.sw_running == 0 { 1 } else { 0 }
+        }
+        return V2_ACT_REDRAW_PANE
+    } else if key == 114 || key == 82 { // r/R: reset active timer
+        if app.pomo_mode != 0 {
+            app.pomo_running = 0
+            app.pomo_secs = POMO_DEFAULT_SECS
+            app.pomo_done_flash = 0
+        } else {
+            os.sw_running = 0
+            os.sw_secs = 0
+        }
+        return V2_ACT_REDRAW_PANE
+    } else if key == 112 || key == 80 { // p/P: quick 25m Pomodoro preset
+        app.pomo_mode = 1
+        app.pomo_secs = POMO_DEFAULT_SECS
+        app.pomo_running = 1
+        app.pomo_done_flash = 0
+        v2_play_chime_note(660, 60)
+        return V2_ACT_REDRAW_PANE
+    }
+    V2_ACT_NONE
+}

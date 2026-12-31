@@ -185,6 +185,18 @@ void hal_beep(uint32_t freq_hz, uint32_t ms) {
     outb(0x61, (uint8_t)(spk & ~0x03u));
 }
 
+static uint32_t g_volume = 70u;
+
+uint32_t hal_get_volume(void) { return g_volume; }
+void hal_set_volume(uint32_t pct) {
+    if (pct > 100u) pct = 100u;
+    g_volume = pct;
+}
+void hal_play_tone(uint32_t freq_hz, uint32_t ms) {
+    if (g_volume == 0u) return;
+    hal_beep(freq_hz, ms);
+}
+
 void hal_reboot(void) {
     __asm__ volatile ("cli");
     for (int i = 0; i < 10000; i++) {
@@ -647,6 +659,7 @@ static volatile uint8_t g_mouse_cycle = 0;
 static uint8_t g_mouse_pkt[3];
 static volatile bool g_mouse_moved = false;
 static volatile bool g_mouse_clicked_latch = false;
+static volatile bool g_mouse_rclicked_latch = false;
 static volatile int32_t g_click_x = 320;
 static volatile int32_t g_click_y = 240;
 
@@ -828,7 +841,7 @@ void hal_set_keymap(uint32_t km) { g_keymap = (km != 0) ? 1u : 0u; }
 void hal_cpu_idle(void) {
     if (!g_irq0_alive) { __asm__ volatile ("pause"); return; }
     __asm__ volatile ("cli");
-    if (g_kbd_head == g_kbd_tail && !g_mouse_moved && !g_mouse_clicked_latch) {
+    if (g_kbd_head == g_kbd_tail && !g_mouse_moved && !g_mouse_clicked_latch && !g_mouse_rclicked_latch) {
         __asm__ volatile ("sti; hlt");
     } else {
         __asm__ volatile ("sti");
@@ -862,6 +875,7 @@ uint32_t hal_poll_key(void) {
         if (sc == 0x9D) { g_ctrl = false; continue; }
         if (sc & 0x80) continue;
         if (sc >= 0x3B && sc <= 0x44) return 132u + (sc - 0x3Bu); /* F1..F10 (132..141) */
+        if (sc == 0x58) return 151; /* F12 */
         if (g_ctrl) {
             if (sc == 0x1F) return 142; /* Ctrl+S */
             if (sc == 0x26) return 143; /* Ctrl+L */
@@ -870,6 +884,10 @@ uint32_t hal_poll_key(void) {
             if (sc == 0x21) return 148; /* Ctrl+F */
             if (sc == 0x20) return 149; /* Ctrl+D */
             if (sc == 0x13) return 150; /* Ctrl+R */
+            if (sc == 0x2C) return (g_keymap != 0) ? 153u : 152u; /* US: Ctrl+Z (152), DE: Ctrl+Y (153) */
+            if (sc == 0x15) return (g_keymap != 0) ? 152u : 153u; /* US: Ctrl+Y (153), DE: Ctrl+Z (152) */
+            if (sc == 0x14) return 154; /* Ctrl+T */
+            if (sc == 0x11) return 155; /* Ctrl+W */
             continue;
         }
         char c = 0;
@@ -893,7 +911,8 @@ uint32_t hal_click_x(void) { return (uint32_t)g_click_x; }
 uint32_t hal_click_y(void) { return (uint32_t)g_click_y; }
 uint32_t hal_mouse_buttons(void) { return g_mouse_buttons; }
 uint32_t hal_mouse_moved(void)   { return __atomic_exchange_n(&g_mouse_moved, false, __ATOMIC_ACQ_REL) ? 1u : 0u; }
-uint32_t hal_mouse_clicked(void) { return __atomic_exchange_n(&g_mouse_clicked_latch, false, __ATOMIC_ACQ_REL) ? 1u : 0u; }
+uint32_t hal_mouse_clicked(void)  { return __atomic_exchange_n(&g_mouse_clicked_latch, false, __ATOMIC_ACQ_REL) ? 1u : 0u; }
+uint32_t hal_mouse_rclicked(void) { return __atomic_exchange_n(&g_mouse_rclicked_latch, false, __ATOMIC_ACQ_REL) ? 1u : 0u; }
 
 static bool ps2_wait_write(void) {
     for (uint32_t i = 0; i < 50000; i++) { if ((inb(0x64) & 0x02) == 0) return true; __asm__ volatile ("pause"); }
@@ -946,7 +965,7 @@ static void ps2_init(void) {
     if (ps2_wait_write()) { outb(0x64, 0x60); if (ps2_wait_write()) outb(0x60, cmd); }
     ps2_drain();
 
-    g_mouse_cycle = 0; g_mouse_buttons = 0; g_mouse_moved = false; g_mouse_clicked_latch = false;
+    g_mouse_cycle = 0; g_mouse_buttons = 0; g_mouse_moved = false; g_mouse_clicked_latch = false; g_mouse_rclicked_latch = false;
     g_kbd_head = 0; g_kbd_tail = 0;
 }
 
@@ -1506,6 +1525,13 @@ uint32_t hal_disk_peek_sector(uint32_t lba, uint32_t dst_off) {
     return disk_read_sector(lba, &g_scratch_mem[dst_off]) ? 1u : 0u;
 }
 uint32_t hal_net_is_wifi(void) { return 0; }
+uint32_t hal_save_screenshot(void) { return 0; }
+uint32_t hal_wifi_scan(void) { return 0; }
+uint32_t hal_wifi_ssid_count(void) { return 0; }
+uint32_t hal_wifi_ssid_len(uint32_t idx) { (void)idx; return 0; }
+uint32_t hal_wifi_ssid_byte(uint32_t idx, uint32_t off) { (void)idx; (void)off; return 0; }
+uint32_t hal_wifi_rssi(uint32_t idx) { (void)idx; return 0; }
+uint32_t hal_wifi_connect(uint32_t a, uint32_t b, uint32_t c, uint32_t d) { (void)a; (void)b; (void)c; (void)d; return 0; }
 uint32_t hal_battery_pct(void) { return 255u; }
 uint32_t hal_battery_charging(void) { return 0; }
 uint32_t hal_disk_model_len(void) { return g_disk_model_len; }
@@ -1712,6 +1738,11 @@ __attribute__((interrupt)) static void isr_irq12(void *frame) {
                     g_click_x = g_mouse_x;
                     g_click_y = g_mouse_y;
                 }
+                if ((new_btns & 2u) != 0 && (g_mouse_buttons & 2u) == 0) {
+                    g_mouse_rclicked_latch = true;
+                    g_click_x = g_mouse_x;
+                    g_click_y = g_mouse_y;
+                }
                 g_mouse_buttons = new_btns;
             }
         }
@@ -1882,7 +1913,7 @@ void _start(void) {
     delay_ms_pit2(5);
     g_irq0_alive = (g_ticks_ms != t0);
 
-    serial_puts("[BloodOS] v1.2.0 Bare-Metal Blood OS HAL ready -> blood_kmain\n");
+    serial_puts("[BloodOS] v2.0.0 Bare-Metal Blood OS HAL ready -> blood_kmain\n");
     (void)blood_kmain();
     hal_halt();
 }

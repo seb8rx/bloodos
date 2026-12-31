@@ -19,6 +19,7 @@
 #include <signal.h>
 #include <strings.h>
 #include <termios.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -50,6 +51,7 @@ static bool      g_native_rgb = true;
 static uint32_t  g_cursor_accent = 0xDC1F3A;
 static uint32_t  g_brightness = 100u;
 static bool      g_hw_backlight = false;
+static uint32_t  g_volume = 70u;
 
 static bool linux_set_hw_backlight(uint32_t pct) {
     if (pct < 20u) pct = 20u;
@@ -89,7 +91,7 @@ static const uint16_t cursor_fill[CUR_H] = {
 static int32_t g_mouse_x = 512, g_mouse_y = 384;
 static int32_t g_click_x = 512, g_click_y = 384;
 static uint32_t g_mouse_buttons = 0;
-static bool g_mouse_moved = false, g_mouse_clicked = false;
+static bool g_mouse_moved = false, g_mouse_clicked = false, g_mouse_rclicked = false;
 static int32_t g_cur_drawn_x = -1, g_cur_drawn_y = -1;
 
 /* ---- Input (/dev/input/event*) ---- */
@@ -204,6 +206,55 @@ void hal_beep(uint32_t freq_hz, uint32_t ms) {
         (void)ioctl(fd, KIOCSOUND, (int)(1193180u / freq_hz));
         hal_delay_ms(ms);
         (void)ioctl(fd, KIOCSOUND, 0);
+        close(fd);
+    }
+}
+
+uint32_t hal_get_volume(void) { return g_volume; }
+
+void hal_set_volume(uint32_t pct) {
+    if (pct > 100u) pct = 100u;
+    g_volume = pct;
+
+    char vol_arg[16];
+    snprintf(vol_arg, sizeof(vol_arg), "%u%%", pct);
+
+    /* Non-blocking double-fork so amixer never stalls UI or leaves zombies */
+    pid_t pid = fork();
+    if (pid == 0) {
+        pid_t gpid = fork();
+        if (gpid == 0) {
+            signal(SIGPIPE, SIG_DFL);
+            int devnull = open("/dev/null", O_RDWR);
+            if (devnull >= 0) {
+                dup2(devnull, STDIN_FILENO);
+                dup2(devnull, STDOUT_FILENO);
+                dup2(devnull, STDERR_FILENO);
+                if (devnull > STDERR_FILENO) close(devnull);
+            }
+            execlp("amixer", "amixer", "sset", "Master", vol_arg, (char *)NULL);
+            _exit(127);
+        }
+        _exit(0);
+    } else if (pid > 0) {
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    }
+}
+
+void hal_play_tone(uint32_t freq_hz, uint32_t ms) {
+    if (g_volume == 0u || freq_hz < 20u || freq_hz > 20000u || ms == 0u) return;
+    if (ms > 1000u) ms = 1000u;
+    int fd = open("/dev/tty0", O_WRONLY | O_CLOEXEC);
+    if (fd < 0) fd = open("/dev/console", O_WRONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        uint32_t div = 1193180u / freq_hz;
+        if (div < 1u) div = 1u;
+        if (div > 65535u) div = 65535u;
+        if (ioctl(fd, KIOCSOUND, (int)div) == 0) {
+            hal_delay_ms(ms);
+            (void)ioctl(fd, KIOCSOUND, 0);
+        }
         close(fd);
     }
 }
@@ -458,6 +509,74 @@ static void vram_draw_cursor(int32_t cx, int32_t cy) {
     }
     g_cur_drawn_x = cx; g_cur_drawn_y = cy;
 }
+static inline void put_le16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+static inline void put_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static uint8_t g_bmp_row[4096u * 3u + 4u];
+
+uint32_t hal_save_screenshot(void) {
+    if (g_fb_w == 0u || g_fb_h == 0u || (uint64_t)g_fb_w * (uint64_t)g_fb_h > MAX_BB_PIXELS)
+        return 0u;
+    uint32_t row_bytes = (g_fb_w * 3u + 3u) & ~3u;
+    if (row_bytes > sizeof(g_bmp_row)) return 0u;
+    uint64_t img_size64 = (uint64_t)row_bytes * (uint64_t)g_fb_h;
+    if (img_size64 > 0x7FFFFFFFu - 54u) return 0u;
+    uint32_t img_size  = (uint32_t)img_size64;
+    uint32_t file_size = 54u + img_size;
+
+    (void)mkdir("/var/lib/bloodos", 0755);
+    const char *tmp_path = "/var/lib/bloodos/screenshot.bmp.tmp";
+    const char *dst_path = "/var/lib/bloodos/screenshot.bmp";
+
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) return 0u;
+    FILE *f = fdopen(fd, "wb");
+    if (!f) { close(fd); unlink(tmp_path); return 0u; }
+
+    uint8_t hdr[54];
+    memset(hdr, 0, sizeof(hdr));
+    hdr[0] = 'B'; hdr[1] = 'M';
+    put_le32(hdr + 2,  file_size);
+    put_le32(hdr + 10, 54u);
+    put_le32(hdr + 14, 40u);
+    put_le32(hdr + 18, g_fb_w);
+    put_le32(hdr + 22, g_fb_h);
+    put_le16(hdr + 26, 1u);
+    put_le16(hdr + 28, 24u);
+    put_le32(hdr + 30, 0u);
+    put_le32(hdr + 34, img_size);
+    put_le32(hdr + 38, 2835u);
+    put_le32(hdr + 42, 2835u);
+
+    bool ok = (fwrite(hdr, 1, sizeof(hdr), f) == sizeof(hdr));
+    uint32_t pad = row_bytes - g_fb_w * 3u;
+    for (uint32_t y = g_fb_h; ok && y > 0u; y--) {
+        const uint32_t *src = g_backbuf + (y - 1u) * g_fb_w;
+        for (uint32_t x = 0u; x < g_fb_w; x++) {
+            uint32_t px = src[x];
+            g_bmp_row[x * 3u + 0u] = (uint8_t)(px & 0xFFu);
+            g_bmp_row[x * 3u + 1u] = (uint8_t)((px >> 8) & 0xFFu);
+            g_bmp_row[x * 3u + 2u] = (uint8_t)((px >> 16) & 0xFFu);
+        }
+        for (uint32_t p = 0u; p < pad; p++) g_bmp_row[g_fb_w * 3u + p] = 0u;
+        if (fwrite(g_bmp_row, 1, row_bytes, f) != row_bytes) ok = false;
+    }
+
+    if (ok && (fflush(f) != 0 || fsync(fileno(f)) != 0)) ok = false;
+    if (fclose(f) != 0) ok = false;
+    if (!ok) { unlink(tmp_path); return 0u; }
+    if (rename(tmp_path, dst_path) != 0) { unlink(tmp_path); return 0u; }
+    return 1u;
+}
+
 void hal_present(void) {
     if (!g_fb_vram) return;
     for (uint32_t y = 0; y < g_fb_h; y++) blit_row(g_fb_vram + y * g_fb_stride, g_backbuf + y * g_fb_w, g_fb_w);
@@ -527,6 +646,11 @@ static void poll_evdev(void) {
                     else if (ev.value == 0) g_mouse_buttons &= ~1u;
                     continue;
                 }
+                if (ev.code == BTN_RIGHT) {
+                    if (ev.value == 1) { g_mouse_buttons |= 2u; g_click_x = g_mouse_x; g_click_y = g_mouse_y; g_mouse_rclicked = true; }
+                    else if (ev.value == 0) g_mouse_buttons &= ~2u;
+                    continue;
+                }
                 if (ev.code == KEY_LEFTSHIFT || ev.code == KEY_RIGHTSHIFT) { g_shift = (ev.value != 0); continue; }
                 if (ev.code == KEY_LEFTCTRL  || ev.code == KEY_RIGHTCTRL)  { g_ctrl  = (ev.value != 0); continue; }
                 if (ev.code == KEY_RIGHTALT) { g_altgr = (ev.value != 0); continue; }
@@ -539,6 +663,7 @@ static void poll_evdev(void) {
                 if (ev.code == KEY_PAGEUP)   { kbd_push(145); continue; }
                 if (ev.code == KEY_PAGEDOWN) { kbd_push(146); continue; }
                 if (ev.code >= KEY_F1 && ev.code <= KEY_F10) { kbd_push(132u + (ev.code - KEY_F1)); continue; }
+                if (ev.code == KEY_F12)      { if (ev.value == 1) kbd_push(151); continue; }
                 if (g_ctrl) {
                     if (ev.code == KEY_S) kbd_push(142);
                     else if (ev.code == KEY_L) kbd_push(143);
@@ -547,6 +672,10 @@ static void poll_evdev(void) {
                     else if (ev.code == KEY_F) kbd_push(148);
                     else if (ev.code == KEY_D) kbd_push(149);
                     else if (ev.code == KEY_R) kbd_push(150);
+                    else if (ev.code == KEY_Z) kbd_push(g_keymap ? 153u : 152u);
+                    else if (ev.code == KEY_Y) kbd_push(g_keymap ? 152u : 153u);
+                    else if (ev.code == KEY_T) kbd_push(154);
+                    else if (ev.code == KEY_W) kbd_push(155);
                     continue;
                 }
                 if (ev.code < 128) {
@@ -638,6 +767,7 @@ uint32_t hal_click_y(void) { return (uint32_t)g_click_y; }
 uint32_t hal_mouse_buttons(void) { return g_mouse_buttons; }
 uint32_t hal_mouse_moved(void)   { bool m = g_mouse_moved; g_mouse_moved = false; return m ? 1u : 0u; }
 uint32_t hal_mouse_clicked(void) { bool c = g_mouse_clicked; g_mouse_clicked = false; return c ? 1u : 0u; }
+uint32_t hal_mouse_rclicked(void) { bool c = g_mouse_rclicked; g_mouse_rclicked = false; return c ? 1u : 0u; }
 uint32_t hal_get_keymap(void) { return g_keymap; }
 void hal_set_keymap(uint32_t km) { g_keymap = km ? 1u : 0u; }
 
@@ -1035,6 +1165,507 @@ uint32_t hal_net_http_get(uint32_t url_off, uint32_t url_len, uint32_t dst_off, 
     if (raw_got == 0) { g_net_err = 6; return 0xFFFFFFFFu; }
     g_net_err = 0;
     return html_clean_for_bloodweb(g_http_raw, raw_got, &g_scratch_mem[dst_off], dst_cap);
+}
+
+/* ---- Wi-Fi Scanner & Switcher (iw / iwlist + wpa_cli, zero shell) ---- */
+#define WIFI_MAX_SSIDS    16u
+#define WIFI_MAX_SSID_LEN 63u
+
+struct WifiAp {
+    char     ssid[WIFI_MAX_SSID_LEN + 1u];
+    uint32_t len;
+    uint32_t rssi; /* 0..100% */
+};
+
+static struct WifiAp g_wifi_aps[WIFI_MAX_SSIDS];
+static uint32_t      g_wifi_ap_count = 0u;
+static char          g_wifi_scan_buf[65536];
+
+static void secure_zero(void *p, size_t n) {
+    volatile uint8_t *vp = (volatile uint8_t *)p;
+    for (size_t i = 0; i < n; i++) vp[i] = 0u;
+}
+
+static bool wifi_valid_iface_name(const char *s) {
+    if (!s || s[0] == '\0' || s[0] == '-') return false;
+    size_t n = 0;
+    for (; s[n] != '\0'; n++) {
+        char c = s[n];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+        if (!ok) return false;
+    }
+    return (n > 0 && n < IFNAMSIZ);
+}
+
+static void wifi_get_iface(char *out, size_t cap) {
+    if (access("/sys/class/net/wlan0", F_OK) == 0) {
+        snprintf(out, cap, "wlan0");
+        return;
+    }
+    DIR *d = opendir("/sys/class/net");
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (!wifi_valid_iface_name(de->d_name)) continue;
+            char p[128];
+            snprintf(p, sizeof(p), "/sys/class/net/%s/wireless", de->d_name);
+            if (access(p, F_OK) == 0) {
+                snprintf(out, cap, "%s", de->d_name);
+                closedir(d);
+                return;
+            }
+        }
+        closedir(d);
+    }
+    snprintf(out, cap, "wlan0");
+}
+
+static ssize_t run_cmd_capture(const char *const argv[], char *out, size_t out_cap,
+                               uint32_t timeout_ms, int *exit_code) {
+    if (exit_code) *exit_code = -1;
+    if (out && out_cap > 0) out[0] = '\0';
+
+    int pipefd[2];
+    if (pipe2(pipefd, O_CLOEXEC) != 0) return -1;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        signal(SIGPIPE, SIG_DFL);
+        close(pipefd[0]);
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull != pipefd[1] && devnull > STDERR_FILENO) close(devnull);
+        }
+        if (pipefd[1] != STDOUT_FILENO) {
+            dup2(pipefd[1], STDOUT_FILENO);
+            close(pipefd[1]);
+        }
+        execvp(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+
+    close(pipefd[1]);
+    int fl = fcntl(pipefd[0], F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(pipefd[0], F_SETFL, fl | O_NONBLOCK);
+
+    size_t got = 0;
+    bool timed_out = false;
+    uint64_t deadline = hal_ticks_ms() + (uint64_t)timeout_ms;
+
+    for (;;) {
+        uint64_t now = hal_ticks_ms();
+        if (now >= deadline) { timed_out = true; break; }
+        uint64_t rem64 = deadline - now;
+        int rem = (rem64 > 60000ULL) ? 60000 : (int)rem64;
+
+        struct pollfd pfd;
+        pfd.fd = pipefd[0];
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, rem);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) { timed_out = true; break; }
+        if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) {
+            char chunk[512];
+            ssize_t n = read(pipefd[0], chunk, sizeof(chunk));
+            if (n < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                break;
+            }
+            if (n == 0) break;
+            if (out && out_cap > 1u && got < out_cap - 1u) {
+                size_t avail = (out_cap - 1u) - got;
+                size_t copy = ((size_t)n < avail) ? (size_t)n : avail;
+                memcpy(out + got, chunk, copy);
+                got += copy;
+            }
+        }
+    }
+
+    close(pipefd[0]);
+    if (out && out_cap > 0u) out[got] = '\0';
+
+    int status = 0;
+    pid_t wr = waitpid(pid, &status, WNOHANG);
+    if (wr == 0) {
+        if (timed_out) {
+            (void)kill(pid, SIGTERM);
+        }
+        uint64_t grace_end = hal_ticks_ms() + (timed_out ? 100ULL : 250ULL);
+        while (wr == 0 && hal_ticks_ms() < grace_end) {
+            hal_delay_ms(10u);
+            wr = waitpid(pid, &status, WNOHANG);
+        }
+        if (wr == 0) {
+            (void)kill(pid, SIGTERM);
+            hal_delay_ms(20u);
+            wr = waitpid(pid, &status, WNOHANG);
+        }
+        if (wr == 0) {
+            (void)kill(pid, SIGKILL);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        }
+    } else if (wr < 0) {
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    }
+
+    if (exit_code) {
+        *exit_code = (!timed_out && WIFEXITED(status)) ? WEXITSTATUS(status) : -1;
+    }
+    return timed_out ? -1 : (ssize_t)got;
+}
+
+static uint32_t wifi_dbm_to_pct(long dbm) {
+    if (dbm <= -100L) return 0u;
+    if (dbm >= -50L)  return 100u;
+    return (uint32_t)(2L * (dbm + 100L));
+}
+
+static void wifi_add_ap(const char *ssid, uint32_t len, uint32_t rssi) {
+    if (len == 0u) return;
+    if (len > WIFI_MAX_SSID_LEN) len = WIFI_MAX_SSID_LEN;
+    if (rssi > 100u) rssi = 100u;
+
+    for (uint32_t i = 0; i < g_wifi_ap_count; i++) {
+        if (g_wifi_aps[i].len == len && memcmp(g_wifi_aps[i].ssid, ssid, len) == 0) {
+            if (rssi > g_wifi_aps[i].rssi) g_wifi_aps[i].rssi = rssi;
+            return;
+        }
+    }
+
+    uint32_t slot = g_wifi_ap_count;
+    if (g_wifi_ap_count < WIFI_MAX_SSIDS) {
+        g_wifi_ap_count++;
+    } else {
+        uint32_t min_idx = 0u;
+        for (uint32_t i = 1u; i < WIFI_MAX_SSIDS; i++) {
+            if (g_wifi_aps[i].rssi < g_wifi_aps[min_idx].rssi) min_idx = i;
+        }
+        if (rssi <= g_wifi_aps[min_idx].rssi) return;
+        slot = min_idx;
+    }
+    memcpy(g_wifi_aps[slot].ssid, ssid, len);
+    g_wifi_aps[slot].ssid[len] = '\0';
+    g_wifi_aps[slot].len = len;
+    g_wifi_aps[slot].rssi = rssi;
+}
+
+static void wifi_sort_aps(void) {
+    for (uint32_t i = 1u; i < g_wifi_ap_count; i++) {
+        struct WifiAp key = g_wifi_aps[i];
+        uint32_t j = i;
+        while (j > 0u && g_wifi_aps[j - 1u].rssi < key.rssi) {
+            g_wifi_aps[j] = g_wifi_aps[j - 1u];
+            j--;
+        }
+        g_wifi_aps[j] = key;
+    }
+}
+
+static uint32_t wifi_copy_printable(char *dst, size_t dst_cap, const char *src, size_t slen) {
+    while (slen > 0u && (src[slen - 1u] == '\r' || src[slen - 1u] == '\n')) slen--;
+    if (slen == 0u) return 0u;
+    if (slen >= 4u && memcmp(src, "\\x00", 4) == 0) return 0u;
+    uint32_t out = 0u;
+    for (size_t i = 0; i < slen && out + 1u < dst_cap; i++) {
+        uint8_t c = (uint8_t)src[i];
+        if (c >= 32u && c <= 126u) dst[out++] = (char)c;
+    }
+    dst[out] = '\0';
+    return out;
+}
+
+static const char *find_substr_in_line(const char *start, const char *end, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0u || (size_t)(end - start) < nlen) return NULL;
+    for (const char *p = start; p + nlen <= end; p++) {
+        if (memcmp(p, needle, nlen) == 0) return p;
+    }
+    return NULL;
+}
+
+static void parse_iw_scan(const char *buf) {
+    char cur_ssid[WIFI_MAX_SSID_LEN + 1u];
+    uint32_t cur_len = 0u;
+    uint32_t cur_rssi = 50u;
+    bool in_bss = false;
+
+    const char *p = buf;
+    while (*p != '\0') {
+        const char *eol = p;
+        while (*eol != '\0' && *eol != '\n') eol++;
+
+        if ((size_t)(eol - p) >= 4u && memcmp(p, "BSS ", 4) == 0) {
+            if (in_bss && cur_len > 0u) wifi_add_ap(cur_ssid, cur_len, cur_rssi);
+            in_bss = true;
+            cur_len = 0u;
+            cur_rssi = 50u;
+        } else if (in_bss) {
+            const char *s = p;
+            while (s < eol && (*s == ' ' || *s == '\t')) s++;
+            size_t rem = (size_t)(eol - s);
+            if (cur_len == 0u && rem > 6u && memcmp(s, "SSID: ", 6) == 0) {
+                cur_len = wifi_copy_printable(cur_ssid, sizeof(cur_ssid), s + 6, rem - 6u);
+            } else if (rem > 8u && memcmp(s, "signal: ", 8) == 0) {
+                char *endp = NULL;
+                long dbm = strtol(s + 8, &endp, 10);
+                if (endp != s + 8) cur_rssi = wifi_dbm_to_pct(dbm);
+            }
+        }
+        p = (*eol == '\n') ? (eol + 1) : eol;
+    }
+    if (in_bss && cur_len > 0u) wifi_add_ap(cur_ssid, cur_len, cur_rssi);
+}
+
+static void parse_iwlist_scan(const char *buf) {
+    char cur_ssid[WIFI_MAX_SSID_LEN + 1u];
+    uint32_t cur_len = 0u;
+    uint32_t cur_rssi = 50u;
+    bool in_cell = false;
+    bool has_qual = false;
+
+    const char *p = buf;
+    while (*p != '\0') {
+        const char *eol = p;
+        while (*eol != '\0' && *eol != '\n') eol++;
+
+        const char *s = p;
+        while (s < eol && (*s == ' ' || *s == '\t')) s++;
+        size_t rem = (size_t)(eol - s);
+
+        if (rem >= 5u && memcmp(s, "Cell ", 5) == 0) {
+            if (in_cell && cur_len > 0u) wifi_add_ap(cur_ssid, cur_len, cur_rssi);
+            in_cell = true;
+            cur_len = 0u;
+            cur_rssi = 50u;
+            has_qual = false;
+        } else if (in_cell) {
+            if (rem >= 8u && memcmp(s, "ESSID:\"", 7) == 0) {
+                const char *val = s + 7;
+                const char *q = eol;
+                while (q > val && q[-1] != '"') q--;
+                if (q > val && q[-1] == '"') {
+                    cur_len = wifi_copy_printable(cur_ssid, sizeof(cur_ssid), val, (size_t)((q - 1) - val));
+                }
+            } else {
+                const char *qp = find_substr_in_line(s, eol, "Quality=");
+                if (qp) {
+                    char *end1 = NULL, *end2 = NULL;
+                    long num = strtol(qp + 8, &end1, 10);
+                    if (end1 != qp + 8 && end1 < eol && *end1 == '/') {
+                        long den = strtol(end1 + 1, &end2, 10);
+                        if (end2 != end1 + 1 && den > 0L && num >= 0L) {
+                            long pct = (num * 100L) / den;
+                            if (pct > 100L) pct = 100L;
+                            cur_rssi = (uint32_t)pct;
+                            has_qual = true;
+                        }
+                    }
+                }
+                if (!has_qual) {
+                    const char *sp = find_substr_in_line(s, eol, "Signal level=");
+                    if (sp) {
+                        char *endp = NULL;
+                        long val = strtol(sp + 13, &endp, 10);
+                        if (endp != sp + 13) {
+                            if (val < 0L) cur_rssi = wifi_dbm_to_pct(val);
+                            else if (val <= 100L) cur_rssi = (uint32_t)val;
+                        }
+                    }
+                }
+            }
+        }
+        p = (*eol == '\n') ? (eol + 1) : eol;
+    }
+    if (in_cell && cur_len > 0u) wifi_add_ap(cur_ssid, cur_len, cur_rssi);
+}
+
+uint32_t hal_wifi_scan(void) {
+    g_wifi_ap_count = 0u;
+
+    char iface[IFNAMSIZ];
+    wifi_get_iface(iface, sizeof(iface));
+
+    uint64_t deadline = hal_ticks_ms() + 3000ULL;
+    int ec = -1;
+    const char *argv_iw[] = { "iw", "dev", iface, "scan", NULL };
+    ssize_t n = run_cmd_capture(argv_iw, g_wifi_scan_buf, sizeof(g_wifi_scan_buf), 3000u, &ec);
+    if (n > 0 && ec == 0) {
+        parse_iw_scan(g_wifi_scan_buf);
+    }
+    if (g_wifi_ap_count == 0u) {
+        uint64_t now = hal_ticks_ms();
+        if (now < deadline) {
+            uint32_t rem = (uint32_t)(deadline - now);
+            if (rem > 1000u) rem = 1000u;
+            const char *argv_dump[] = { "iw", "dev", iface, "scan", "dump", NULL };
+            n = run_cmd_capture(argv_dump, g_wifi_scan_buf, sizeof(g_wifi_scan_buf), rem, &ec);
+            if (n > 0 && ec == 0) {
+                parse_iw_scan(g_wifi_scan_buf);
+            }
+        }
+    }
+    if (g_wifi_ap_count == 0u) {
+        uint64_t now = hal_ticks_ms();
+        if (now < deadline) {
+            uint32_t rem = (uint32_t)(deadline - now);
+            const char *argv_iwlist[] = { "iwlist", iface, "scan", NULL };
+            n = run_cmd_capture(argv_iwlist, g_wifi_scan_buf, sizeof(g_wifi_scan_buf), rem, &ec);
+            if (n > 0 && ec == 0) {
+                parse_iwlist_scan(g_wifi_scan_buf);
+            }
+        }
+    }
+
+    wifi_sort_aps();
+    return g_wifi_ap_count;
+}
+
+uint32_t hal_wifi_ssid_count(void) { return g_wifi_ap_count; }
+
+uint32_t hal_wifi_ssid_len(uint32_t idx) {
+    return (idx < g_wifi_ap_count) ? g_wifi_aps[idx].len : 0u;
+}
+
+uint32_t hal_wifi_ssid_byte(uint32_t idx, uint32_t off) {
+    if (idx >= g_wifi_ap_count || off >= g_wifi_aps[idx].len) return 0u;
+    return (uint32_t)(uint8_t)g_wifi_aps[idx].ssid[off];
+}
+
+uint32_t hal_wifi_rssi(uint32_t idx) {
+    return (idx < g_wifi_ap_count) ? g_wifi_aps[idx].rssi : 0u;
+}
+
+static bool extract_last_line(const char *buf, char *out, size_t out_cap) {
+    const char *last_s = NULL, *last_e = NULL;
+    const char *p = buf;
+    while (*p != '\0') {
+        const char *e = p;
+        while (*e != '\0' && *e != '\n') e++;
+        const char *s = p;
+        const char *t = e;
+        while (s < t && (*s == ' ' || *s == '\t' || *s == '\r')) s++;
+        while (t > s && (t[-1] == ' ' || t[-1] == '\t' || t[-1] == '\r')) t--;
+        if (t > s) { last_s = s; last_e = t; }
+        p = (*e == '\n') ? (e + 1) : e;
+    }
+    if (!last_s) return false;
+    size_t len = (size_t)(last_e - last_s);
+    if (len >= out_cap) len = out_cap - 1u;
+    memcpy(out, last_s, len);
+    out[len] = '\0';
+    return true;
+}
+
+static bool wpa_cli_expect_ok(const char *const argv[]) {
+    char resp[256];
+    int ec = -1;
+    ssize_t n = run_cmd_capture(argv, resp, sizeof(resp), 2500u, &ec);
+    if (n <= 0 || ec != 0) return false;
+    char line[64];
+    if (!extract_last_line(resp, line, sizeof(line))) return false;
+    return strcmp(line, "OK") == 0;
+}
+
+uint32_t hal_wifi_connect(uint32_t ssid_off, uint32_t ssid_len, uint32_t pass_off, uint32_t pass_len) {
+    if (ssid_off > sizeof(g_scratch_mem) || ssid_len > sizeof(g_scratch_mem) - ssid_off ||
+        pass_off > sizeof(g_scratch_mem) || pass_len > sizeof(g_scratch_mem) - pass_off) {
+        return 0u;
+    }
+    if (ssid_len == 0u || ssid_len > WIFI_MAX_SSID_LEN || pass_len > 64u) {
+        return 0u;
+    }
+
+    char quoted_ssid[WIFI_MAX_SSID_LEN + 3u];
+    char quoted_pass[67u];
+    quoted_ssid[0] = '"';
+    for (uint32_t i = 0u; i < ssid_len; i++) {
+        uint8_t c = g_scratch_mem[ssid_off + i];
+        if (c < 32u || c >= 127u || c == '"' || c == '\\') return 0u;
+        quoted_ssid[1u + i] = (char)c;
+    }
+    quoted_ssid[1u + ssid_len] = '"';
+    quoted_ssid[2u + ssid_len] = '\0';
+
+    if (pass_len > 0u) {
+        quoted_pass[0] = '"';
+        for (uint32_t i = 0u; i < pass_len; i++) {
+            uint8_t c = g_scratch_mem[pass_off + i];
+            if (c < 32u || c >= 127u || c == '"' || c == '\\') {
+                secure_zero(quoted_pass, sizeof(quoted_pass));
+                return 0u;
+            }
+            quoted_pass[1u + i] = (char)c;
+        }
+        quoted_pass[1u + pass_len] = '"';
+        quoted_pass[2u + pass_len] = '\0';
+    } else {
+        quoted_pass[0] = '\0';
+    }
+
+    char iface[IFNAMSIZ];
+    wifi_get_iface(iface, sizeof(iface));
+
+    char resp[256];
+    int ec = -1;
+    const char *argv_add[] = { "wpa_cli", "-i", iface, "add_network", NULL };
+    ssize_t n = run_cmd_capture(argv_add, resp, sizeof(resp), 2500u, &ec);
+    char id_str[32];
+    if (n <= 0 || ec != 0 || !extract_last_line(resp, id_str, sizeof(id_str))) {
+        secure_zero(quoted_pass, sizeof(quoted_pass));
+        return 0u;
+    }
+    size_t id_len = strlen(id_str);
+    if (id_len == 0u || id_len > 8u) {
+        secure_zero(quoted_pass, sizeof(quoted_pass));
+        return 0u;
+    }
+    for (size_t i = 0; i < id_len; i++) {
+        if (id_str[i] < '0' || id_str[i] > '9') {
+            secure_zero(quoted_pass, sizeof(quoted_pass));
+            return 0u;
+        }
+    }
+
+    const char *argv_ssid[] = { "wpa_cli", "-i", iface, "set_network", id_str, "ssid", quoted_ssid, NULL };
+    bool ok = wpa_cli_expect_ok(argv_ssid);
+
+    if (ok) {
+        if (pass_len == 0u) {
+            const char *argv_open[] = { "wpa_cli", "-i", iface, "set_network", id_str, "key_mgmt", "NONE", NULL };
+            ok = wpa_cli_expect_ok(argv_open);
+        } else {
+            const char *argv_psk[] = { "wpa_cli", "-i", iface, "set_network", id_str, "psk", quoted_pass, NULL };
+            ok = wpa_cli_expect_ok(argv_psk);
+        }
+    }
+    secure_zero(quoted_pass, sizeof(quoted_pass));
+
+    if (ok) {
+        const char *argv_sel[] = { "wpa_cli", "-i", iface, "select_network", id_str, NULL };
+        ok = wpa_cli_expect_ok(argv_sel);
+    }
+
+    if (!ok) {
+        const char *argv_rm[] = { "wpa_cli", "-i", iface, "remove_network", id_str, NULL };
+        (void)run_cmd_capture(argv_rm, resp, sizeof(resp), 1500u, &ec);
+        return 0u;
+    }
+
+    const char *argv_save[] = { "wpa_cli", "-i", iface, "save_config", NULL };
+    (void)run_cmd_capture(argv_save, resp, sizeof(resp), 2500u, &ec);
+    return 1u;
 }
 
 /* ---- Linux Init ---- */

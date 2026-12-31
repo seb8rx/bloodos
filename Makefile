@@ -49,7 +49,7 @@ $(BUILD)/bloodos-wifi: $(IR_DIR)/.emitted hal/hal_linux.c hal/font8x16.h | $(BUI
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(IR_DIR)/.emitted: kernel/lib.blood kernel/package.blood | $(BUILD)
+$(IR_DIR)/.emitted: kernel/lib.blood kernel/v2_apps.blood kernel/package.blood | $(BUILD)
 	rm -rf $(IR_DIR)
 	cd kernel && $(BLOOD) build bloodos.main --emit ir -o ../$(IR_DIR)
 	grep '^@\.fn_' $(IR_DIR)/0004-entry.ll > $(IR_DIR)/blame_names.ll
