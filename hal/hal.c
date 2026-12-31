@@ -567,9 +567,11 @@ void hal_draw_wallpaper(uint32_t theme_id) {
                 row[x] = (r << 16) | (g << 8) | b;
             }
         }
-        for (uint32_t y = 52; y + 16 < g_fb_h; y += 32)
-            for (uint32_t x = 24; x + 24 < g_fb_w; x += 32)
-                g_wallbuf[y * g_fb_w + x] = blend_rgb(g_wallbuf[y * g_fb_w + x], dot_c, 38);
+        for (uint32_t y = 52; y + 16 < g_fb_h; y += 28)
+            for (uint32_t x = 24; x + 24 < g_fb_w; x += 28) {
+                g_wallbuf[y * g_fb_w + x] = blend_rgb(g_wallbuf[y * g_fb_w + x], dot_c, 48);
+                g_wallbuf[y * g_fb_w + x + 1] = blend_rgb(g_wallbuf[y * g_fb_w + x + 1], dot_c, 22);
+            }
         g_wall_cached_theme = theme_id;
         g_wall_ready = true;
     }
@@ -1857,7 +1859,7 @@ void _start(void) {
     delay_ms_pit2(5);
     g_irq0_alive = (g_ticks_ms != t0);
 
-    serial_puts("[BloodOS] v0.9.0 AHCI + AR8152 Net + BloodFS v2 + Audio/Bright HAL ready -> blood_kmain\n");
+    serial_puts("[BloodOS] v1.0.0 Bare-Metal Blood OS HAL ready -> blood_kmain\n");
     (void)blood_kmain();
     hal_halt();
 }
