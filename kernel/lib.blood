@@ -59,6 +59,8 @@ pub extern service Hal {
     fn disk_present() -> u32 = "hal_disk_present"
     fn disk_peek_sector(lba: u32, dst_off: u32) -> u32 = "hal_disk_peek_sector"
     fn net_is_wifi() -> u32 = "hal_net_is_wifi"
+    fn battery_pct() -> u32 = "hal_battery_pct"
+    fn battery_charging() -> u32 = "hal_battery_charging"
     fn disk_model_len() -> u32 = "hal_disk_model_len"
     fn disk_model_byte(idx: u32) -> u32 = "hal_disk_model_byte"
     fn disk_gb() -> u32 = "hal_disk_gb"
@@ -124,7 +126,7 @@ const HIST_SLOTS: u32     = 8
 const CMD_MAX: u32        = 48
 const TELEM_BASE: u32     = 640
 const WEB_URL_BUF: u32    = 704
-const WEB_URL_MAX: u32    = 56
+const WEB_URL_MAX: u32    = 62
 const WEB_HIST_BASE: u32  = 768
 const WEB_HIST_MAX: u32   = 4
 const FS_META_BASE: u32   = 1024
@@ -142,6 +144,7 @@ const TERM_LINE_CAP: u32  = 96
 const CLIP_BUF: u32       = 155648
 const CLIP_CAP: u32       = 256
 const SECTOR_BUF: u32     = 156160
+const WEB_TMP_URL: u32    = 156672
 
 const CALC_LIMIT: i64   = 999999999999
 
@@ -538,7 +541,7 @@ fn draw_boot_splash(w: u32, h: u32, th: Theme) needs { Hal } {
     let tx: u32 = if cx > 84 { cx - 84 } else { 16 }
     draw_text_trans(tx, by + 98, "BloodOS", th.text_main, 3)
     let sx: u32 = if cx > 120 { cx - 120 } else { 16 }
-    draw_text_trans(sx, by + 150, "v1.1.0  |  Bare-Metal Blood OS", th.text_dim, 1)
+    draw_text_trans(sx, by + 150, "v1.2.0  |  Bare-Metal Blood OS", th.text_dim, 1)
 
     let bar_w: u32 = 280
     let bar_x: u32 = if cx > 140 { cx - 140 } else { 16 }
@@ -692,6 +695,25 @@ fn draw_waybar(w: u32, os: OsState, th: Theme) needs { Hal } {
         draw_text_trans(rx - 284, by + 12, if os.layout_full == 0 { "Tile" } else { "Full" }, th.text_main, 1)
         Hal.fill_rounded_rect(rx - 326, by + 7, 32, 26, 7, if os.hover_bar == 7 { th.accent } else { th.pill_act })
         draw_text_trans(rx - 318, by + 12, if Hal.get_keymap() != 0 { "DE" } else { "US" }, if os.hover_bar == 7 { 0xFFFFFF } else { th.ok_col }, 1)
+
+        // Wide-screen status pills (1366x768+): [BAT xx%] [WiFi] (guaranteed clear of clock)
+        if bw > 1130 {
+            if Hal.net_is_wifi() != 0 {
+                let w_up: bool = (Hal.net_link_up() != 0)
+                Hal.fill_rounded_rect(rx - 374, by + 7, 44, 26, 7, th.card_bg)
+                draw_text_trans(rx - 368, by + 12, "WiFi", if w_up { th.ok_col } else { th.warn_col }, 1)
+            }
+            let bat: u32 = Hal.battery_pct()
+            if bat <= 100 {
+                let chg: bool = (Hal.battery_charging() != 0)
+                let bx_b: u32 = if Hal.net_is_wifi() != 0 { rx - 450 } else { rx - 402 }
+                Hal.fill_rounded_rect(bx_b, by + 7, 72, 26, 7, th.card_bg)
+                let bcol: u32 = if chg { th.ok_col } else if bat <= 20 { th.accent_hi } else { th.text_main }
+                draw_text_trans(bx_b + 6, by + 12, if chg { "CHG" } else { "BAT" }, th.text_dim, 1)
+                let bp: u32 = draw_u64_trans(bx_b + 34, by + 12, bat.to_u64(), bcol, 1)
+                draw_text_trans(bp, by + 12, "%", th.text_dim, 1)
+            }
+        }
     }
 }
 
@@ -980,7 +1002,7 @@ fn pci_device_label(ven: u32, dev: u32, cls: u32, sub: u32) -> str {
 
 fn term_neofetch(mut t: TermState, p: Pane, w: u32, h: u32, os: OsState, th: Theme) needs { Hal } {
     term_print(mut t, p, " +-----+ ", th.accent, th)
-    term_println(mut t, p, "BloodOS v1.0.0 Bare-Metal", th.text_main, th)
+    term_println(mut t, p, "BloodOS v1.2.0 Bare-Metal", th.text_main, th)
     term_print(mut t, p, " | ### | ", th.accent, th)
     term_println(mut t, p, "-------------------------", th.accent_dim, th)
     term_print(mut t, p, " | # # | ", th.accent, th)
@@ -1133,7 +1155,7 @@ fn draw_sys_pane(p: Pane, focused: bool, w: u32, h: u32, os: OsState, th: Theme)
     Hal.fill_rounded_rect(p.cx, p.cy, p.cw, 136, 10, th.card_bg)
     Hal.draw_rect(p.cx, p.cy, p.cw, 136, th.border_dim)
     draw_text_trans(p.cx + 14, p.cy + 12, "SYSTEM OVERVIEW", th.accent_hi, 1)
-    draw_text_trans(p.cx + 14, p.cy + 36, "OS:    BloodOS v1.1.0 (Blood)", th.text_main, 1)
+    draw_text_trans(p.cx + 14, p.cy + 36, "OS:    BloodOS v1.2.0 (Blood)", th.text_main, 1)
     draw_text_trans(p.cx + 14, p.cy + 58, "CPU:   ", th.text_dim, 1)
     let n: u32 = Hal.cpu_brand_len()
     for i in 0..n {
@@ -1943,9 +1965,31 @@ fn web_load_current(mut os: OsState) needs { Hal } {
         else { web_page_puts(mut plen, "Invalid URL") }
         web_page_puts(mut plen, "</b></li><p>Tip: run <code>net</code> in Terminal (F1) to check network status.</p><p><a href=\"blood://home\">Back to Home</a></p>")
     } else if web_url_starts(os, "https://") {
-        web_page_puts(mut plen, "<h1>HTTPS Requires Wi-Fi Edition</h1><p>Boot <b>BloodOS v1.1.0 (Wi-Fi Edition)</b> from Limine to browse live <code>https://</code> sites over Wi-Fi, or try <code>http://info.cern.ch</code> on wired Ethernet.</p><p><a href=\"blood://home\">Back to Home</a></p>")
+        web_page_puts(mut plen, "<h1>HTTPS Requires Wi-Fi Edition</h1><p>Boot <b>BloodOS v1.2.0 (Wi-Fi Edition)</b> from Limine to browse live <code>https://</code> sites over Wi-Fi, or try <code>http://info.cern.ch</code> on wired Ethernet.</p><p><a href=\"blood://home\">Back to Home</a></p>")
+    } else if Hal.net_is_wifi() != 0 && os.web_url_len > 0 {
+        // Treat plain text in URL bar as a live DuckDuckGo Lite search query!
+        let pfx: str = "https://lite.duckduckgo.com/lite/?q="
+        let pl: u32 = pfx.len().to_u32()
+        let out_l: u32 = 0
+        for pi in 0..pl { Hal.mem_write(WEB_TMP_URL + out_l, pfx.byte(pi.to_u64()).to_u32()); out_l += 1 }
+        for qi in 0..os.web_url_len {
+            if out_l < 120 {
+                let c: u32 = Hal.mem_read(WEB_URL_BUF + qi)
+                if c == 32 { Hal.mem_write(WEB_TMP_URL + out_l, 43); out_l += 1 }
+                else if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95 {
+                    Hal.mem_write(WEB_TMP_URL + out_l, c); out_l += 1
+                }
+            }
+        }
+        let got: u32 = Hal.net_http_get(WEB_TMP_URL, out_l, WEB_PAGE_BUF, WEB_PAGE_CAP)
+        if got != 0xFFFFFFFF {
+            os.web_page_len = got
+            os.web_scroll = 0
+            return
+        }
+        web_page_puts(mut plen, "<h1>Search Failed</h1><p>Could not reach DuckDuckGo Lite. Check Wi-Fi with <code>net</code>.</p><p><a href=\"blood://home\">Back to Home</a></p>")
     } else {
-        web_page_puts(mut plen, "<h1>Unknown URL Scheme</h1><p>Try <code>blood://home</code>, <code>blood://sys</code>, <code>blood://files</code>, <code>file://index.html</code>, or <code>http://info.cern.ch</code>.</p><p><a href=\"blood://home\">Go Home</a></p>")
+        web_page_puts(mut plen, "<h1>Unknown URL Scheme</h1><p>Try <code>blood://home</code>, <code>blood://sys</code>, <code>blood://files</code>, <code>file://index.html</code>, or type a search query!</p><p><a href=\"blood://home\">Go Home</a></p>")
     }
     os.web_page_len = plen
     os.web_scroll = 0
@@ -2077,10 +2121,10 @@ fn draw_web_body(p: Pane, mut os: OsState, th: Theme) needs { Hal } {
                 mode_h1 = 1
             } else if web_tag_match(i + 1, close, "/h1") {
                 mode_h1 = 0; cx = vx + 18; v_y += 36
-            } else if web_tag_match(i + 1, close, "h2") {
+            } else if web_tag_match(i + 1, close, "h2") || web_tag_match(i + 1, close, "h3") {
                 if cx > vx + 18 { cx = vx + 18; v_y += 22 }
                 mode_h2 = 1
-            } else if web_tag_match(i + 1, close, "/h2") {
+            } else if web_tag_match(i + 1, close, "/h2") || web_tag_match(i + 1, close, "/h3") {
                 mode_h2 = 0; cx = vx + 18; v_y += 24
             } else if web_tag_match(i + 1, close, "p") || web_tag_match(i + 1, close, "ul") || web_tag_match(i + 1, close, "table") {
                 if cx > vx + 18 { cx = vx + 18; v_y += 20 }
@@ -2120,16 +2164,24 @@ fn draw_web_body(p: Pane, mut os: OsState, th: Theme) needs { Hal } {
             } else if web_tag_match(i + 1, close, "/code") {
                 mode_code = 0
             } else if web_tag_match(i + 1, close, "a") {
-                let q1: u32 = i + 2
-                while (q1 < close && Hal.mem_read(WEB_PAGE_BUF + q1) != 34) { q1 += 1 }
-                if q1 + 1 < close {
-                    let q2: u32 = q1 + 1
-                    while (q2 < close && Hal.mem_read(WEB_PAGE_BUF + q2) != 34) { q2 += 1 }
-                    link_href_s = q1 + 1
-                    link_href_l = q2 - (q1 + 1)
-                    in_link = 1
-                    link_x0 = cx
-                    link_vy0 = v_y
+                // Find href="..." or href='...' specifically inside <a ...>
+                let k: u32 = i + 2
+                while (k + 6 < close) {
+                    if web_prefix_match(k, close, "href=") {
+                        let q: u32 = Hal.mem_read(WEB_PAGE_BUF + k + 5)
+                        if q == 34 || q == 39 {
+                            let q1: u32 = k + 6
+                            let q2: u32 = q1
+                            while (q2 < close && Hal.mem_read(WEB_PAGE_BUF + q2) != q) { q2 += 1 }
+                            link_href_s = q1
+                            link_href_l = q2 - q1
+                            in_link = 1
+                            link_x0 = cx
+                            link_vy0 = v_y
+                        }
+                        break
+                    }
+                    k += 1
                 }
             } else if web_tag_match(i + 1, close, "/a") {
                 if in_link != 0 {
@@ -2145,11 +2197,15 @@ fn draw_web_body(p: Pane, mut os: OsState, th: Theme) needs { Hal } {
             i = if close < plen { close + 1 } else { plen }
         } else if mode_skip != 0 {
             i += 1
-        } else if ch == 38 { // '&' basic HTML entities (&lt; &gt; &amp;)
+        } else if ch == 38 { // '&' HTML entities (&lt; &gt; &amp; &quot; &#39; &apos; &nbsp;)
             let out_c: u32 = 38
             if web_prefix_match(i + 1, plen, "lt;") { out_c = 60; i += 4 }
             else if web_prefix_match(i + 1, plen, "gt;") { out_c = 62; i += 4 }
             else if web_prefix_match(i + 1, plen, "amp;") { out_c = 38; i += 5 }
+            else if web_prefix_match(i + 1, plen, "quot;") { out_c = 34; i += 6 }
+            else if web_prefix_match(i + 1, plen, "#39;") || web_prefix_match(i + 1, plen, "#x27;") { out_c = 39; i += if web_prefix_match(i + 1, plen, "#39;") { 5 } else { 6 } }
+            else if web_prefix_match(i + 1, plen, "apos;") { out_c = 39; i += 6 }
+            else if web_prefix_match(i + 1, plen, "nbsp;") { out_c = 32; i += 6 }
             else { i += 1 }
             let sc: u32 = if mode_h1 != 0 { 2 } else { 1 }
             let fg: u32 = if in_link != 0 { th.info_col } else if mode_h1 != 0 || mode_h2 != 0 { th.accent_hi } else if mode_code != 0 { th.ok_col } else if mode_b != 0 { 0xFFFFFF } else { th.text_main }
@@ -2184,6 +2240,25 @@ fn draw_web_body(p: Pane, mut os: OsState, th: Theme) needs { Hal } {
         } else if ch >= 32 && ch <= 126 {
             let sc: u32 = if mode_h1 != 0 { 2 } else { 1 }
             let fg: u32 = if in_link != 0 { th.info_col } else if mode_h1 != 0 || mode_h2 != 0 { th.accent_hi } else if mode_code != 0 { th.ok_col } else if mode_b != 0 { 0xFFFFFF } else { th.text_main }
+            // Word-boundary wrap: if at start of a word and it won't fit on this line, wrap early
+            if ch != 32 && cx > vx + 18 && (i == 0 || Hal.mem_read(WEB_PAGE_BUF + i - 1) == 32 || Hal.mem_read(WEB_PAGE_BUF + i - 1) == 62) {
+                let wl: u32 = 0
+                while (i + wl < plen && wl < 24) {
+                    let wc: u32 = Hal.mem_read(WEB_PAGE_BUF + i + wl)
+                    if wc <= 32 || wc == 60 { break }
+                    wl += 1
+                }
+                if wl > 0 && cx + wl * 8 * sc > max_x && vx + 18 + wl * 8 * sc <= max_x {
+                    if in_link != 0 && cx > link_x0 && link_vy0 >= scroll_y && (link_vy0 - scroll_y) + 18 < vh {
+                        let sy_l: u32 = vy + (link_vy0 - scroll_y)
+                        let lw: u32 = cx - link_x0
+                        Hal.fill_rect(link_x0, sy_l + 16, lw, 1, th.info_col)
+                        web_record_link(mut os, link_x0, sy_l, lw, 18, link_href_s, link_href_l)
+                    }
+                    cx = vx + 18; v_y += if mode_h1 != 0 { 34 } else { 20 }
+                    if in_link != 0 { link_x0 = cx; link_vy0 = v_y }
+                }
+            }
             if cx + 8 * sc > max_x {
                 if in_link != 0 && cx > link_x0 && link_vy0 >= scroll_y && (link_vy0 - scroll_y) + 18 < vh {
                     let sy_l: u32 = vy + (link_vy0 - scroll_y)
@@ -2492,7 +2567,7 @@ pub fn blood_kmain() -> u32 {
     provide { Hal } {
         let w: u32 = Hal.fb_width()
         let h: u32 = Hal.fb_height()
-        serial_print("[BloodOS] Starting BloodOS v1.1.0...\n")
+        serial_print("[BloodOS] Starting BloodOS v1.2.0...\n")
 
         let loaded: u32 = Hal.disk_load()
         if loaded == 0 {
@@ -2848,10 +2923,46 @@ pub fn blood_kmain() -> u32 {
                             }
                             if hit < os.web_link_cnt {
                                 let base: u32 = WEB_LINKS_BASE + hit * 64
-                                let ulen: u32 = Hal.mem_read(base + 8)
-                                let clen: u32 = if ulen > WEB_URL_MAX { WEB_URL_MAX } else { ulen }
-                                for ui in 0..clen { Hal.mem_write(WEB_URL_BUF + ui, Hal.mem_read(base + 9 + ui)) }
-                                os.web_url_len = clen
+                                let raw_ul: u32 = Hal.mem_read(base + 8)
+                                let ulen: u32 = if raw_ul > 54 { 54 } else { raw_ul }
+                                let has_scheme: bool = false
+                                let si: u32 = 0
+                                while (si + 2 < ulen) {
+                                    let sc_b: u32 = Hal.mem_read(base + 9 + si)
+                                    if sc_b == 47 || sc_b == 63 || sc_b == 35 { break }
+                                    if si >= 1 && sc_b == 58 && Hal.mem_read(base + 10 + si) == 47 && Hal.mem_read(base + 11 + si) == 47 {
+                                        has_scheme = true
+                                        break
+                                    }
+                                    si += 1
+                                }
+                                if has_scheme {
+                                    let clen: u32 = if ulen > WEB_URL_MAX { WEB_URL_MAX } else { ulen }
+                                    for ui in 0..clen { Hal.mem_write(WEB_URL_BUF + ui, Hal.mem_read(base + 9 + ui)) }
+                                    os.web_url_len = clen
+                                } else if ulen >= 2 && Hal.mem_read(base + 9) == 47 && Hal.mem_read(base + 10) == 47 {
+                                    // Protocol-relative "//host/..." -> prepend "https:"
+                                    let pfx: str = "https:"
+                                    let out_l: u32 = 0
+                                    for pi in 0..6 { Hal.mem_write(WEB_TMP_URL + out_l, pfx.byte(pi).to_u32()); out_l += 1 }
+                                    for ui in 0..ulen { if out_l < WEB_URL_MAX { Hal.mem_write(WEB_TMP_URL + out_l, Hal.mem_read(base + 9 + ui)); out_l += 1 } }
+                                    for ui in 0..out_l { Hal.mem_write(WEB_URL_BUF + ui, Hal.mem_read(WEB_TMP_URL + ui)) }
+                                    os.web_url_len = out_l
+                                } else if ulen >= 1 && (web_url_starts(os, "http://") || web_url_starts(os, "https://")) {
+                                    // Relative path "/path" or "path" -> resolve against current scheme://host
+                                    let h_end: u32 = if web_url_starts(os, "https://") { 8 } else { 7 }
+                                    while (h_end < os.web_url_len && Hal.mem_read(WEB_URL_BUF + h_end) != 47) { h_end += 1 }
+                                    let out_l: u32 = 0
+                                    for hi in 0..h_end { if out_l < WEB_URL_MAX { Hal.mem_write(WEB_TMP_URL + out_l, Hal.mem_read(WEB_URL_BUF + hi)); out_l += 1 } }
+                                    if Hal.mem_read(base + 9) != 47 && out_l < WEB_URL_MAX { Hal.mem_write(WEB_TMP_URL + out_l, 47); out_l += 1 }
+                                    for ui in 0..ulen { if out_l < WEB_URL_MAX { Hal.mem_write(WEB_TMP_URL + out_l, Hal.mem_read(base + 9 + ui)); out_l += 1 } }
+                                    for ui in 0..out_l { Hal.mem_write(WEB_URL_BUF + ui, Hal.mem_read(WEB_TMP_URL + ui)) }
+                                    os.web_url_len = out_l
+                                } else {
+                                    let clen: u32 = if ulen > WEB_URL_MAX { WEB_URL_MAX } else { ulen }
+                                    for ui in 0..clen { Hal.mem_write(WEB_URL_BUF + ui, Hal.mem_read(base + 9 + ui)) }
+                                    os.web_url_len = clen
+                                }
                                 web_hist_push(mut os)
                                 web_load_current(mut os)
                                 redrawn = true
@@ -2935,7 +3046,7 @@ pub fn blood_kmain() -> u32 {
                         if t.cmd_len == 0 {
                             // no-op
                         } else if cmd_eq(sp, "help") {
-                            term_println(mut t, p0, "BloodOS v1.1.0 Shell Commands:", th.accent_hi, th)
+                            term_println(mut t, p0, "BloodOS v1.2.0 Shell Commands:", th.accent_hi, th)
                             term_println(mut t, p0, "  ls | cat | wc | stat | head | tail | grep | find | run <f>", th.text_main, th)
                             term_println(mut t, p0, "  touch | rm | edit | cp | mv | write | echo | hexdump | diskdump", th.text_main, th)
                             term_println(mut t, p0, "  net | open <url> | tz <+N> | bright <20..100> | beep [Hz]", th.text_main, th)
@@ -3541,7 +3652,7 @@ pub fn blood_kmain() -> u32 {
                         } else if cmd_eq(sp, "neofetch") || cmd_eq(sp, "info") {
                             term_neofetch(mut t, p0, w, h, os, th)
                         } else if cmd_eq(sp, "uname") {
-                            term_println(mut t, p0, if Hal.net_is_wifi() != 0 { "BloodOS 1.1.0 x86_64 Blood-0.0.28 Wi-Fi+HTTPS+BloodWeb" } else { "BloodOS 1.1.0 x86_64 Blood-0.0.28 Bare-Metal AHCI+BloodWeb" }, th.text_main, th)
+                            term_println(mut t, p0, if Hal.net_is_wifi() != 0 { "BloodOS 1.2.0 x86_64 Blood-0.0.28 Wi-Fi+HTTPS+BloodWeb" } else { "BloodOS 1.2.0 x86_64 Blood-0.0.28 Bare-Metal AHCI+BloodWeb" }, th.text_main, th)
                         } else if cmd_eq(sp, "uptime") {
                             term_print(mut t, p0, "up ", th.text_dim, th)
                             term_print_u64(mut t, p0, os.uptime_sec.to_u64(), th.ok_col, th)

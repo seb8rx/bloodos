@@ -49,6 +49,31 @@ static uint32_t  g_r_shift = 16, g_g_shift = 8, g_b_shift = 0;
 static bool      g_native_rgb = true;
 static uint32_t  g_cursor_accent = 0xDC1F3A;
 static uint32_t  g_brightness = 100u;
+static bool      g_hw_backlight = false;
+
+static bool linux_set_hw_backlight(uint32_t pct) {
+    if (pct < 20u) pct = 20u;
+    if (pct > 100u) pct = 100u;
+    const char *cands[2] = { "/sys/class/backlight/radeon_bl0", "/sys/class/backlight/acpi_video0" };
+    for (int i = 0; i < 2; i++) {
+        char pmax[96], pcur[96];
+        snprintf(pmax, sizeof(pmax), "%s/max_brightness", cands[i]);
+        snprintf(pcur, sizeof(pcur), "%s/brightness", cands[i]);
+        FILE *fm = fopen(pmax, "r");
+        if (!fm) continue;
+        unsigned long mx = 0;
+        if (fscanf(fm, "%lu", &mx) != 1 || mx == 0 || mx > 10000000ul) { fclose(fm); continue; }
+        fclose(fm);
+        unsigned long val = (mx * (unsigned long)pct) / 100ul;
+        if (val == 0) val = 1;
+        if (val > mx) val = mx;
+        FILE *fc = fopen(pcur, "w");
+        if (!fc) continue;
+        int ok = (fprintf(fc, "%lu\n", val) > 0);
+        if (fclose(fc) == 0 && ok) return true;
+    }
+    return false;
+}
 
 /* ---- Cursor ---- */
 #define CUR_W 12
@@ -235,7 +260,12 @@ uint32_t hal_fb_width(void)  { return g_fb_w; }
 uint32_t hal_fb_height(void) { return g_fb_h; }
 void hal_set_cursor_accent(uint32_t col) { g_cursor_accent = col; }
 uint32_t hal_get_brightness(void) { return g_brightness; }
-void hal_set_brightness(uint32_t pct) { if (pct < 20u) pct = 20u; if (pct > 100u) pct = 100u; g_brightness = pct; }
+void hal_set_brightness(uint32_t pct) {
+    if (pct < 20u) pct = 20u;
+    if (pct > 100u) pct = 100u;
+    g_brightness = pct;
+    g_hw_backlight = linux_set_hw_backlight(pct);
+}
 
 void hal_put_pixel(uint32_t x, uint32_t y, uint32_t color) {
     if (x < g_fb_w && y < g_fb_h) g_backbuf[y * g_fb_w + x] = color;
@@ -389,9 +419,9 @@ void hal_draw_char_trans(uint32_t x, uint32_t y, uint32_t ch, uint32_t fg, uint3
 }
 
 static void blit_row(uint32_t *dst, const uint32_t *src, uint32_t count) {
-    if (g_brightness >= 100u && g_native_rgb) {
+    if ((g_hw_backlight || g_brightness >= 100u) && g_native_rgb) {
         memcpy(dst, src, (size_t)count * 4u);
-    } else if (g_brightness >= 100u) {
+    } else if (g_hw_backlight || g_brightness >= 100u) {
         for (uint32_t i = 0; i < count; i++) dst[i] = pack_color(src[i]);
     } else {
         uint32_t s256 = (g_brightness * 256u) / 100u;
@@ -644,6 +674,7 @@ uint32_t hal_disk_load(void) {
     g_keymap       = g_saved_keymap;
     g_tz_enc       = (hdr[6] <= 26u) ? hdr[6] : 13u;
     g_brightness   = (hdr[7] >= 20u && hdr[7] <= 100u) ? hdr[7] : 100u;
+    g_hw_backlight = linux_set_hw_backlight(g_brightness);
     return 1u;
 }
 
@@ -684,6 +715,37 @@ uint32_t hal_cpu_temp_c(void) {
     return 0;
 }
 
+uint32_t hal_battery_pct(void) {
+    const char *paths[2] = { "/sys/class/power_supply/BAT0/capacity", "/sys/class/power_supply/BAT1/capacity" };
+    for (int i = 0; i < 2; i++) {
+        FILE *f = fopen(paths[i], "r");
+        if (f) {
+            unsigned int v = 0;
+            int ok = (fscanf(f, "%u", &v) == 1);
+            fclose(f);
+            if (ok && v <= 100u) return v;
+        }
+    }
+    return 255u;
+}
+
+uint32_t hal_battery_charging(void) {
+    const char *paths[2] = { "/sys/class/power_supply/BAT0/status", "/sys/class/power_supply/BAT1/status" };
+    for (int i = 0; i < 2; i++) {
+        FILE *f = fopen(paths[i], "r");
+        if (f) {
+            char buf[32] = {0};
+            if (fgets(buf, sizeof(buf), f)) {
+                fclose(f);
+                if (strncmp(buf, "Charging", 8) == 0 || strncmp(buf, "Full", 4) == 0) return 1u;
+                return 0u;
+            }
+            fclose(f);
+        }
+    }
+    return 0u;
+}
+
 /* ---- Wi-Fi & Live HTTPS Networking ---- */
 uint32_t hal_net_is_wifi(void)  { return 1u; }
 uint32_t hal_net_present(void)  { return 1u; }
@@ -718,18 +780,148 @@ uint32_t hal_net_mac_byte(uint32_t idx) {
     return b;
 }
 
+static uint8_t g_http_raw[65536];
+
+static bool ci_prefix(const uint8_t *s, uint32_t rem, const char *lit) {
+    uint32_t l = (uint32_t)strlen(lit);
+    if (rem < l) return false;
+    for (uint32_t i = 0; i < l; i++) {
+        uint8_t a = s[i], b = (uint8_t)lit[i];
+        if (a >= 'A' && a <= 'Z') a += 32;
+        if (b >= 'A' && b <= 'Z') b += 32;
+        if (a != b) return false;
+    }
+    return true;
+}
+
+static bool ci_tag(const uint8_t *t, uint32_t tlen, const char *name) {
+    uint32_t l = (uint32_t)strlen(name);
+    if (tlen < l) return false;
+    for (uint32_t i = 0; i < l; i++) {
+        uint8_t a = t[i], b = (uint8_t)name[i];
+        if (a >= 'A' && a <= 'Z') a += 32;
+        if (b >= 'A' && b <= 'Z') b += 32;
+        if (a != b) return false;
+    }
+    if (tlen == l) return true;
+    uint8_t nxt = t[l];
+    return nxt == ' ' || nxt == '\t' || nxt == '\r' || nxt == '\n' || nxt == '/';
+}
+
+static uint32_t html_clean_for_bloodweb(const uint8_t *src, uint32_t slen, uint8_t *dst, uint32_t dcap) {
+    uint32_t out = 0, i = 0;
+    int skip_depth = 0;
+    bool last_sp = true;
+    while (i < slen && out + 2 < dcap) {
+        if (src[i] == '<') {
+            if (ci_prefix(src + i, slen - i, "<!--")) {
+                i += 4;
+                while (i + 2 < slen && !(src[i] == '-' && src[i + 1] == '-' && src[i + 2] == '>')) i++;
+                i = (i + 2 < slen) ? (i + 3) : slen;
+                continue;
+            }
+            uint32_t close = i + 1;
+            while (close < slen && src[close] != '>') close++;
+            if (close >= slen) break; /* truncated tag at end of 64KB buffer */
+            uint32_t tlen = close - (i + 1);
+            const uint8_t *t = src + i + 1;
+            bool self_close = (tlen > 0 && t[tlen - 1] == '/');
+
+            if (ci_tag(t, tlen, "head") || ci_tag(t, tlen, "script") ||
+                ci_tag(t, tlen, "style") || ci_tag(t, tlen, "svg") ||
+                ci_tag(t, tlen, "noscript")) {
+                if (!self_close) skip_depth++;
+            } else if (ci_tag(t, tlen, "/head") || ci_tag(t, tlen, "/script") ||
+                       ci_tag(t, tlen, "/style") || ci_tag(t, tlen, "/svg") ||
+                       ci_tag(t, tlen, "/noscript")) {
+                if (skip_depth > 0) skip_depth--;
+            } else if (skip_depth == 0) {
+                if (ci_tag(t, tlen, "a")) {
+                    /* Extract exact href="..." or href='...' and emit minimal <a href="..."> */
+                    for (uint32_t k = 1; k + 5 < tlen; k++) {
+                        if (ci_prefix(t + k, tlen - k, "href=") &&
+                            (t[k - 1] == ' ' || t[k - 1] == '\t' || t[k - 1] == '\n' || t[k - 1] == '\r')) {
+                            uint32_t v = k + 5;
+                            uint8_t q = t[v];
+                            if (q == '"' || q == '\'') {
+                                v++;
+                                uint32_t ve = v;
+                                while (ve < tlen && t[ve] != q) ve++;
+                                uint32_t hlen = ve - v;
+                                if (hlen > 0 && hlen <= 200 && out + 11 + hlen < dcap) {
+                                    memcpy(dst + out, "<a href=\"", 9); out += 9;
+                                    memcpy(dst + out, t + v, hlen); out += hlen;
+                                    dst[out++] = '"'; dst[out++] = '>';
+                                    last_sp = false;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                } else {
+                    const char *emit = NULL;
+                    if (ci_tag(t, tlen, "h1")) emit = "<h1>";
+                    else if (ci_tag(t, tlen, "/h1")) emit = "</h1>";
+                    else if (ci_tag(t, tlen, "h2")) emit = "<h2>";
+                    else if (ci_tag(t, tlen, "/h2")) emit = "</h2>";
+                    else if (ci_tag(t, tlen, "h3")) emit = "<h3>";
+                    else if (ci_tag(t, tlen, "/h3")) emit = "</h3>";
+                    else if (ci_tag(t, tlen, "p")) emit = "<p>";
+                    else if (ci_tag(t, tlen, "/p")) emit = "</p>";
+                    else if (ci_tag(t, tlen, "br")) emit = "<br>";
+                    else if (ci_tag(t, tlen, "hr")) emit = "<hr>";
+                    else if (ci_tag(t, tlen, "li")) emit = "<li>";
+                    else if (ci_tag(t, tlen, "/li")) emit = "</li>";
+                    else if (ci_tag(t, tlen, "ul")) emit = "<ul>";
+                    else if (ci_tag(t, tlen, "/ul")) emit = "</ul>";
+                    else if (ci_tag(t, tlen, "b") || ci_tag(t, tlen, "strong")) emit = "<b>";
+                    else if (ci_tag(t, tlen, "/b") || ci_tag(t, tlen, "/strong")) emit = "</b>";
+                    else if (ci_tag(t, tlen, "code")) emit = "<code>";
+                    else if (ci_tag(t, tlen, "/code")) emit = "</code>";
+                    else if (ci_tag(t, tlen, "tr")) emit = "<tr>";
+                    else if (ci_tag(t, tlen, "/tr")) emit = "</tr>";
+                    else if (ci_tag(t, tlen, "td")) emit = "<td>";
+                    else if (ci_tag(t, tlen, "th")) emit = "<th>";
+                    else if (ci_tag(t, tlen, "/th")) emit = "</th>";
+                    else if (ci_tag(t, tlen, "/a")) emit = "</a>";
+                    if (emit) {
+                        uint32_t el = (uint32_t)strlen(emit);
+                        if (out + el < dcap) {
+                            memcpy(dst + out, emit, el);
+                            out += el;
+                            last_sp = false;
+                        }
+                    }
+                }
+            }
+            i = close + 1;
+        } else if (skip_depth > 0) {
+            i++;
+        } else {
+            uint8_t c = src[i++];
+            if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+                if (!last_sp && out < dcap) { dst[out++] = ' '; last_sp = true; }
+            } else if (c >= 32 && c <= 126) {
+                dst[out++] = c;
+                last_sp = false;
+            }
+        }
+    }
+    return out;
+}
+
 uint32_t hal_net_http_get(uint32_t url_off, uint32_t url_len, uint32_t dst_off, uint32_t dst_cap) {
     if (url_off > sizeof(g_scratch_mem) || url_len > sizeof(g_scratch_mem) - url_off ||
         dst_off > sizeof(g_scratch_mem) || dst_cap > sizeof(g_scratch_mem) - dst_off ||
-        url_len < 8u || url_len > 120u || dst_cap == 0) {
+        url_len < 8u || url_len > 240u || dst_cap == 0) {
         g_net_err = 7; return 0xFFFFFFFFu;
     }
     if (hal_net_ip() == 0) { g_net_err = 2; return 0xFFFFFFFFu; }
 
-    char url[128];
+    char url[256];
     for (uint32_t i = 0; i < url_len; i++) {
         uint8_t c = g_scratch_mem[url_off + i];
-        if (c < 33 || c > 126 || c == '\'' || c == '"' || c == ';' || c == '|' || c == '&' || c == '$' || c == '`') {
+        if (c < 33 || c > 126 || c == '\'' || c == '"' || c == ';' || c == '|' || c == '$' || c == '`') {
             g_net_err = 7; return 0xFFFFFFFFu;
         }
         url[i] = (char)c;
@@ -747,31 +939,34 @@ uint32_t hal_net_http_get(uint32_t url_off, uint32_t url_len, uint32_t dst_off, 
         g_net_err = 6; return 0xFFFFFFFFu;
     }
     if (pid == 0) {
+        signal(SIGPIPE, SIG_DFL);
         close(pipefd[0]);
-        dup2(pipefd[1], STDOUT_FILENO);
+        if (pipefd[1] != STDOUT_FILENO) {
+            dup2(pipefd[1], STDOUT_FILENO);
+            close(pipefd[1]);
+        }
         int devnull = open("/dev/null", O_WRONLY);
         if (devnull >= 0) { dup2(devnull, STDERR_FILENO); close(devnull); }
-        close(pipefd[1]);
-        execlp("curl", "curl", "-sSL", "--max-time", "6",
+        execlp("curl", "curl", "-sSLg", "--max-time", "8", "--max-redirs", "5",
                "--proto", "=http,https", "--proto-redir", "=http,https",
-               "-A", "BloodWeb/1.1", "--", url, (char *)NULL);
-        execlp("wget", "wget", "-q", "-T", "6", "-O", "-", "--", url, (char *)NULL);
+               "-A", "Mozilla/5.0 (BloodOS 1.2)", "--", url, (char *)NULL);
+        execlp("wget", "wget", "-q", "-T", "8", "--max-redirect=5", "-O", "-", "--", url, (char *)NULL);
         _exit(127);
     }
     close(pipefd[1]);
-    uint32_t got = 0;
-    while (got < dst_cap) {
-        ssize_t n = read(pipefd[0], &g_scratch_mem[dst_off + got], dst_cap - got);
+    uint32_t raw_got = 0;
+    while (raw_got < sizeof(g_http_raw)) {
+        ssize_t n = read(pipefd[0], g_http_raw + raw_got, sizeof(g_http_raw) - raw_got);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
-        got += (uint32_t)n;
+        raw_got += (uint32_t)n;
     }
     close(pipefd[0]);
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    if (got == 0) { g_net_err = 6; return 0xFFFFFFFFu; }
+    if (raw_got == 0) { g_net_err = 6; return 0xFFFFFFFFu; }
     g_net_err = 0;
-    return got;
+    return html_clean_for_bloodweb(g_http_raw, raw_got, &g_scratch_mem[dst_off], dst_cap);
 }
 
 /* ---- Linux Init ---- */
@@ -906,6 +1101,7 @@ int main(void) {
         (void)ioctl(g_tty_fd, KDSETMODE, KD_GRAPHICS);
     }
 
+    g_hw_backlight = linux_set_hw_backlight(g_brightness);
     linux_sysinfo_init();
     linux_evdev_init();
     (void)blood_kmain();

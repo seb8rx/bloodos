@@ -1503,6 +1503,8 @@ uint32_t hal_disk_peek_sector(uint32_t lba, uint32_t dst_off) {
     return disk_read_sector(lba, &g_scratch_mem[dst_off]) ? 1u : 0u;
 }
 uint32_t hal_net_is_wifi(void) { return 0; }
+uint32_t hal_battery_pct(void) { return 255u; }
+uint32_t hal_battery_charging(void) { return 0; }
 uint32_t hal_disk_model_len(void) { return g_disk_model_len; }
 uint32_t hal_disk_model_byte(uint32_t idx) { return (idx < g_disk_model_len) ? (uint32_t)(uint8_t)g_disk_model[idx] : 0; }
 uint32_t hal_disk_gb(void) { return g_disk_gb; }
@@ -1877,7 +1879,7 @@ void _start(void) {
     delay_ms_pit2(5);
     g_irq0_alive = (g_ticks_ms != t0);
 
-    serial_puts("[BloodOS] v1.1.0 Bare-Metal Blood OS HAL ready -> blood_kmain\n");
+    serial_puts("[BloodOS] v1.2.0 Bare-Metal Blood OS HAL ready -> blood_kmain\n");
     (void)blood_kmain();
     hal_halt();
 }
