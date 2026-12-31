@@ -56,8 +56,10 @@ pub extern service Hal {
     fn get_keymap() -> u32 = "hal_get_keymap"
     fn set_keymap(km: u32) -> () = "hal_set_keymap"
     fn disk_present() -> u32 = "hal_disk_present"
-    fn disk_save() -> u32 = "hal_disk_save"
+    fn disk_save(theme_id: u32) -> u32 = "hal_disk_save"
     fn disk_load() -> u32 = "hal_disk_load"
+    fn disk_saved_theme() -> u32 = "hal_disk_saved_theme"
+    fn disk_saved_keymap() -> u32 = "hal_disk_saved_keymap"
     fn rdtsc() -> u64 = "hal_rdtsc"
     fn cpu_pause() -> () = "hal_cpu_pause"
     fn cpu_idle() -> () = "hal_cpu_idle"
@@ -195,6 +197,14 @@ fn get_theme(id: u32) -> Theme {
 
 fn theme_name(id: u32) -> str {
     if id == 1 { "Bloodmoon" } else if id == 2 { "TokyoRed" } else if id == 3 { "Amber" } else { "Obsidian" }
+}
+
+fn disk_mode_short(m: u32) -> str {
+    if m == 2 { "AHCI" } else if m == 1 { "ATA" } else { "RAM" }
+}
+
+fn disk_mode_long(m: u32) -> str {
+    if m == 2 { "AHCI SATA DMA" } else if m == 1 { "ATA PIO" } else { "RAM-only" }
 }
 
 // ---- Low-level Drawing & Formatting Helpers ----
@@ -384,6 +394,24 @@ fn fs_delete(id: u32) needs { Hal } {
     fs_set_size(id, 0)
 }
 
+fn fs_rename_from_cmd(id: u32, start: u32, nlen: u32) needs { Hal } {
+    if id >= FS_MAX_FILES || nlen == 0 { return }
+    let clen: u32 = if nlen > 24 { 24 } else { nlen }
+    Hal.mem_write(FS_META_BASE + id * 64 + 1, clen)
+    for i in 0..clen {
+        Hal.mem_write(FS_META_BASE + id * 64 + 8 + i, Hal.mem_read(CMD_BUF + start + i))
+    }
+}
+
+fn fs_copy(src: u32, dst: u32) needs { Hal } {
+    if src >= FS_MAX_FILES || dst >= FS_MAX_FILES || src == dst { return }
+    let sz: u32 = fs_size(src)
+    for i in 0..sz {
+        fs_data_write(dst, i, fs_data_read(src, i))
+    }
+    fs_set_size(dst, sz)
+}
+
 fn fs_count() -> u32 needs { Hal } {
     let c: u32 = 0
     for id in 0..FS_MAX_FILES { if fs_used(id) != 0 { c += 1 } }
@@ -403,10 +431,10 @@ fn fs_first_used() -> u32 needs { Hal } {
 
 fn fs_init_seed() needs { Hal } {
     for i in 0..FS_MAX_FILES { Hal.mem_write(FS_META_BASE + i * 64, 0) }
-    let _ = fs_create_str("README.md", "# BloodOS v0.6.0\n\nBare-metal x86_64 OS written in Blood.\n\nWorkspaces:\n- F1 DEV:   Terminal + System Monitor\n- F2 FILE:  File Manager + Text Editor\n- F3 HW:    PCI Devices + Memory Map\n- F4 TOOL:  Calculator + Clock\n\nTry 'ls', 'cat README.md', 'lspci', 'mem', 'save'!")
-    let _ = fs_create_str("notes.txt", "BloodOS Daily Notes\n-------------------\n- Real x86_64 IDT loaded\n- Limine physical memmap active\n- Real PCI bus scanner online\n- BloodFS in-memory filesystem ready")
+    let _ = fs_create_str("README.md", "# BloodOS v0.7.0\n\nBare-metal x86_64 OS written in Blood.\nNative AHCI SATA DMA persistence!\n\nWorkspaces:\n- F1 DEV:   Terminal + System Monitor\n- F2 FILE:  File Manager + Text Editor\n- F3 HW:    PCI Devices + Memory Map\n- F4 TOOL:  Calculator + Clock\n\nTry 'ls', 'cp', 'mv', 'write', 'hexdump', 'save'!")
+    let _ = fs_create_str("notes.txt", "BloodOS Daily Notes\n-------------------\n- Real x86_64 IDT loaded\n- Native AHCI SATA DMA driver online\n- Limine physical memmap active\n- Real PCI bus scanner online\n- BloodFS + Theme + Keymap persist on disk")
     let _ = fs_create_str("hello.blood", "namespace hello\n\npub fn main() {\n    // Bare-metal Blood!\n    let x: u32 = 42\n}")
-    let _ = fs_create_str("sys.conf", "hostname=bloodlaptop\ntheme=obsidian\nlayout=tiled\narch=x86_64\nheap=0")
+    let _ = fs_create_str("sys.conf", "hostname=bloodlaptop\ntheme=obsidian\nlayout=tiled\narch=x86_64\ndisk=ahci\nheap=0")
 }
 
 // ---- Boot Splash ----
@@ -425,7 +453,7 @@ fn draw_boot_splash(w: u32, h: u32, th: Theme) needs { Hal } {
     let tx: u32 = if cx > 84 { cx - 84 } else { 16 }
     draw_text_trans(tx, by + 98, "BloodOS", th.text_main, 3)
     let sx: u32 = if cx > 120 { cx - 120 } else { 16 }
-    draw_text_trans(sx, by + 150, "v0.6.0  |  Bare-Metal Blood OS", th.text_dim, 1)
+    draw_text_trans(sx, by + 150, "v0.7.0  |  Bare-Metal Blood OS", th.text_dim, 1)
 
     let bar_w: u32 = 260
     let bar_x: u32 = if cx > 130 { cx - 130 } else { 16 }
@@ -676,7 +704,7 @@ fn pci_class_name(cls: u32, sub: u32) -> str {
 
 fn term_neofetch(mut t: TermState, p: Pane, w: u32, h: u32, os: OsState, th: Theme) needs { Hal } {
     term_print(mut t, p, " +-----+ ", th.accent, th)
-    term_println(mut t, p, "BloodOS v0.6.0 Bare-Metal", th.text_main, th)
+    term_println(mut t, p, "BloodOS v0.7.0 Bare-Metal", th.text_main, th)
     term_print(mut t, p, " | ### | ", th.accent, th)
     term_println(mut t, p, "-------------------------", th.accent_dim, th)
     term_print(mut t, p, " | # # | ", th.accent, th)
@@ -693,10 +721,11 @@ fn term_neofetch(mut t: TermState, p: Pane, w: u32, h: u32, os: OsState, th: The
     term_print_u64(mut t, p, Hal.pci_count().to_u64(), th.text_main, th)
     term_println(mut t, p, " PCI devs", th.text_dim, th)
     term_print(mut t, p, " | ### | ", th.accent_dim, th)
-    term_print(mut t, p, "FS:     ", th.accent_hi, th)
-    term_print(mut t, p, "BloodFS (", th.text_main, th)
+    term_print(mut t, p, "Disk:   ", th.accent_hi, th)
+    term_print(mut t, p, disk_mode_long(Hal.disk_present()), th.ok_col, th)
+    term_print(mut t, p, " (", th.text_dim, th)
     term_print_u64(mut t, p, fs_count().to_u64(), th.accent_hi, th)
-    term_println(mut t, p, " files)", th.text_main, th)
+    term_println(mut t, p, " files)", th.text_dim, th)
     term_print(mut t, p, " +-----+ ", th.accent_dim, th)
     term_print(mut t, p, "Disp:   ", th.accent_hi, th)
     term_print_u64(mut t, p, w.to_u64(), th.text_main, th)
@@ -772,7 +801,7 @@ fn draw_sys_storage_card(p: Pane, th: Theme) needs { Hal } {
     draw_text_trans(p.cx + 14, c3y + 82, "PCI Bus: ", th.text_dim, 1)
     let px: u32 = draw_u64_trans(p.cx + 86, c3y + 82, Hal.pci_count().to_u64(), th.accent_hi, 1)
     draw_text_trans(px + 4, c3y + 82, "devices | Disk:", th.text_main, 1)
-    draw_text_trans(px + 132, c3y + 82, if Hal.disk_present() != 0 { "ATA" } else { "RAM" }, th.ok_col, 1)
+    draw_text_trans(px + 132, c3y + 82, disk_mode_short(Hal.disk_present()), th.ok_col, 1)
     draw_text_trans(p.cx + 14, c3y + 104, "Heap:    0 B (100% Zero-Alloc Kernel)", th.ok_col, 1)
 
     if ch_c >= 168 {
@@ -795,7 +824,7 @@ fn draw_sys_pane(p: Pane, focused: bool, w: u32, h: u32, os: OsState, th: Theme)
     Hal.fill_rounded_rect(p.cx, p.cy, p.cw, 136, 10, th.card_bg)
     Hal.draw_rect(p.cx, p.cy, p.cw, 136, th.border_dim)
     draw_text_trans(p.cx + 14, p.cy + 12, "SYSTEM OVERVIEW", th.accent_hi, 1)
-    draw_text_trans(p.cx + 14, p.cy + 36, "OS:    BloodOS v0.6.0 (Blood)", th.text_main, 1)
+    draw_text_trans(p.cx + 14, p.cy + 36, "OS:    BloodOS v0.7.0 (Blood)", th.text_main, 1)
     draw_text_trans(p.cx + 14, p.cy + 58, "CPU:   ", th.text_dim, 1)
     let n: u32 = Hal.cpu_brand_len()
     for i in 0..n {
@@ -885,9 +914,19 @@ fn draw_editor_body(p: Pane, os: OsState, th: Theme) needs { Hal } {
         Hal.draw_char_trans(p.cx + 12 + ci * 8, p.cy + 7, fs_name_byte(fid, ci), th.accent_hi, 1)
     }
     let sz: u32 = fs_size(fid)
-    if p.cw > 260 {
-        let sx: u32 = draw_u64_trans(p.cx + p.cw - 110, p.cy + 7, sz.to_u64(), th.ok_col, 1)
+    if p.cw > 220 {
+        // Clickable [Save] pill on the right of editor status bar
+        Hal.fill_rounded_rect(p.cx + p.cw - 62, p.cy + 4, 56, 22, 6, th.card_bg)
+        draw_text_trans(p.cx + p.cw - 50, p.cy + 7, "Save", th.ok_col, 1)
+    }
+    if p.cw > 320 {
+        let sx: u32 = draw_u64_trans(p.cx + p.cw - 178, p.cy + 7, sz.to_u64(), th.ok_col, 1)
         draw_text_trans(sx + 4, p.cy + 7, "/ 2048 B", th.text_dim, 1)
+    }
+    if p.cw > 420 && os.disk_msg == 1 {
+        draw_text_trans(p.cx + p.cw - 246, p.cy + 7, "Saved!", th.ok_col, 1)
+    } else if p.cw > 420 && os.disk_msg == 2 {
+        draw_text_trans(p.cx + p.cw - 246, p.cy + 7, "NoDisk", th.warn_col, 1)
     }
 
     // Line-numbered text area
@@ -1264,13 +1303,15 @@ pub fn blood_kmain() -> u32 {
     provide { Hal } {
         let w: u32 = Hal.fb_width()
         let h: u32 = Hal.fb_height()
-        serial_print("[BloodOS] Starting BloodOS v0.6.0...\n")
+        serial_print("[BloodOS] Starting BloodOS v0.7.0...\n")
 
-        let init_th: Theme = get_theme(0)
-        draw_boot_splash(w, h, init_th)
-        if Hal.disk_load() == 0 {
+        let loaded: u32 = Hal.disk_load()
+        if loaded == 0 {
             fs_init_seed()
         }
+        let init_tid: u32 = if loaded != 0 { Hal.disk_saved_theme() } else { 0 }
+        let init_th: Theme = get_theme(init_tid)
+        draw_boot_splash(w, h, init_th)
 
         for ti_u64 in 0..32 {
             let ti: u32 = ti_u64.to_u32()
@@ -1278,7 +1319,7 @@ pub fn blood_kmain() -> u32 {
         }
 
         let os: OsState = OsState {
-            ws: 0, focus: 0, layout_full: 0, theme_id: 0,
+            ws: 0, focus: 0, layout_full: 0, theme_id: init_tid,
             launcher_open: 0, launcher_sel: 0, locked: 0,
             active_file: fs_first_used(), next_file_num: 1,
             sw_running: 0, sw_secs: 0, uptime_sec: 0,
@@ -1396,9 +1437,13 @@ pub fn blood_kmain() -> u32 {
                                     redraw_all(os, mut t, calc, w, h)
                                 }
                             } else if mx >= p0.cx + 124 && mx <= p0.cx + 178 {
-                                os.disk_msg = if Hal.disk_save() != 0 { 1 } else { 2 }
+                                os.disk_msg = if Hal.disk_save(os.theme_id) != 0 { 1 } else { 2 }
                                 draw_fm_body(p0, os, th)
                                 Hal.present_rect(p0.cx, p0.cy, p0.cw, p0.ch)
+                                if os.layout_full == 0 {
+                                    draw_editor_body(p1, os, th)
+                                    Hal.present_rect(p1.cx, p1.cy, p1.cw, 30)
+                                }
                             }
                         } else if mx >= p0.cx && mx <= p0.cx + p0.cw && my >= p0.cy + 36 && my < p0.cy + p0.ch {
                             let vis_rows: u32 = if p0.ch > 46 { (p0.ch - 46) / 28 } else { 6 }
@@ -1421,6 +1466,19 @@ pub fn blood_kmain() -> u32 {
                                         seen += 1
                                     }
                                 }
+                            }
+                        }
+                    }
+
+                    // Editor [Save] button click (Workspace 1 right)
+                    if os.ws == 1 && (os.layout_full == 0 || os.focus == 1) && p1.cw > 220 && os.active_file < FS_MAX_FILES && fs_used(os.active_file) != 0 {
+                        if mx >= p1.cx + p1.cw - 62 && mx <= p1.cx + p1.cw - 6 && my >= p1.cy + 2 && my <= p1.cy + 28 {
+                            os.disk_msg = if Hal.disk_save(os.theme_id) != 0 { 1 } else { 2 }
+                            draw_editor_body(p1, os, th)
+                            Hal.present_rect(p1.cx, p1.cy, p1.cw, 30)
+                            if os.layout_full == 0 {
+                                draw_fm_body(p0, os, th)
+                                Hal.present_rect(p0.cx, p0.cy, p0.cw, 30)
                             }
                         }
                     }
@@ -1520,18 +1578,140 @@ pub fn blood_kmain() -> u32 {
                             // no-op
                         } else if cmd_eq(sp, "help") {
                             term_println(mut t, p0, "BloodOS Shell Commands:", th.accent_hi, th)
-                            term_println(mut t, p0, "  ls | cat <f> | touch <f> | rm <f> | edit <f> | save | load", th.text_main, th)
-                            term_println(mut t, p0, "  lspci | mem | neofetch | uname | uptime | date | keymap", th.text_main, th)
-                            term_println(mut t, p0, "  theme | lock | clear | reboot | halt | panic", th.text_main, th)
+                            term_println(mut t, p0, "  ls | cat <f> | touch <f> | rm <f> | edit <f> | hexdump <f>", th.text_main, th)
+                            term_println(mut t, p0, "  cp <a> <b> | mv <a> <b> | write <f> <txt> | echo <txt>", th.text_main, th)
+                            term_println(mut t, p0, "  save | load | lspci | mem | neofetch | uname | uptime | date", th.text_main, th)
+                            term_println(mut t, p0, "  keymap | theme | lock | clear | reboot | halt | panic", th.text_main, th)
                         } else if cmd_eq(sp, "save") {
-                            if Hal.disk_save() != 0 { term_println(mut t, p0, "BloodFS saved to ATA disk (LBA 1024).", th.ok_col, th) }
-                            else { term_println(mut t, p0, "No legacy ATA disk detected (AHCI/RAM-only mode).", th.warn_col, th) }
+                            if Hal.disk_save(os.theme_id) != 0 {
+                                term_print(mut t, p0, "Saved BloodFS + settings to ", th.ok_col, th)
+                                term_println(mut t, p0, disk_mode_long(Hal.disk_present()), th.accent_hi, th)
+                            } else if Hal.disk_present() != 0 {
+                                term_println(mut t, p0, "Disk write/flush failed (I/O error).", th.accent_hi, th)
+                            } else {
+                                term_println(mut t, p0, "No writable disk detected (RAM-only mode).", th.warn_col, th)
+                            }
                         } else if cmd_eq(sp, "load") {
                             if Hal.disk_load() != 0 {
                                 os.active_file = fs_first_used()
-                                term_println(mut t, p0, "BloodFS restored from ATA disk.", th.ok_col, th)
+                                os.theme_id = Hal.disk_saved_theme()
+                                os.disk_msg = 0
+                                redraw_all(os, mut t, calc, w, h)
+                                need_prompt = false
                             } else {
-                                term_println(mut t, p0, "No saved BloodFS image on ATA disk.", th.warn_col, th)
+                                term_println(mut t, p0, "No saved BloodFS image on disk.", th.warn_col, th)
+                            }
+                        } else if cmd_eq(sp, "echo") {
+                            for ci in 0..arg_len { term_putc(mut t, p0, Hal.mem_read(CMD_BUF + arg_start + ci), th.text_main, th) }
+                            term_newline(mut t, p0, th)
+                        } else if cmd_eq(sp, "write") {
+                            let s2: u32 = arg_start
+                            while (s2 < arg_end && Hal.mem_read(CMD_BUF + s2) != 32) { s2 += 1 }
+                            let f_len: u32 = s2 - arg_start
+                            let txt_s: u32 = s2
+                            while (txt_s < arg_end && Hal.mem_read(CMD_BUF + txt_s) == 32) { txt_s += 1 }
+                            let txt_len: u32 = arg_end - txt_s
+                            if f_len == 0 || txt_len == 0 {
+                                term_println(mut t, p0, "usage: write <file> <text>", th.warn_col, th)
+                            } else {
+                                let fid: u32 = fs_find_from_cmd(arg_start, f_len)
+                                if fid >= FS_MAX_FILES { fid = fs_create_from_cmd(arg_start, f_len) }
+                                if fid < FS_MAX_FILES {
+                                    for ci in 0..txt_len { fs_data_write(fid, ci, Hal.mem_read(CMD_BUF + txt_s + ci)) }
+                                    fs_set_size(fid, txt_len)
+                                    os.disk_msg = 0
+                                    if os.active_file >= FS_MAX_FILES { os.active_file = fid }
+                                    term_println(mut t, p0, "written.", th.ok_col, th)
+                                } else {
+                                    term_println(mut t, p0, "BloodFS full (16 files max).", th.accent_hi, th)
+                                }
+                            }
+                        } else if cmd_eq(sp, "cp") {
+                            let s2: u32 = arg_start
+                            while (s2 < arg_end && Hal.mem_read(CMD_BUF + s2) != 32) { s2 += 1 }
+                            let f1_len: u32 = s2 - arg_start
+                            let f2_s: u32 = s2
+                            while (f2_s < arg_end && Hal.mem_read(CMD_BUF + f2_s) == 32) { f2_s += 1 }
+                            let f2_e: u32 = f2_s
+                            while (f2_e < arg_end && Hal.mem_read(CMD_BUF + f2_e) != 32) { f2_e += 1 }
+                            let f2_len: u32 = f2_e - f2_s
+                            if f1_len == 0 || f2_len == 0 || f2_e != arg_end {
+                                term_println(mut t, p0, "usage: cp <src> <dst>", th.warn_col, th)
+                            } else {
+                                let sid: u32 = fs_find_from_cmd(arg_start, f1_len)
+                                if sid >= FS_MAX_FILES {
+                                    term_println(mut t, p0, "cp: source not found", th.accent_hi, th)
+                                } else {
+                                    let did: u32 = fs_find_from_cmd(f2_s, f2_len)
+                                    if did == sid {
+                                        term_println(mut t, p0, "cp: source and destination are identical", th.warn_col, th)
+                                    } else {
+                                        if did >= FS_MAX_FILES { did = fs_create_from_cmd(f2_s, f2_len) }
+                                        if did < FS_MAX_FILES {
+                                            fs_copy(sid, did)
+                                            os.disk_msg = 0
+                                            term_println(mut t, p0, "copied.", th.ok_col, th)
+                                        } else {
+                                            term_println(mut t, p0, "BloodFS full (16 files max).", th.accent_hi, th)
+                                        }
+                                    }
+                                }
+                            }
+                        } else if cmd_eq(sp, "mv") {
+                            let s2: u32 = arg_start
+                            while (s2 < arg_end && Hal.mem_read(CMD_BUF + s2) != 32) { s2 += 1 }
+                            let f1_len: u32 = s2 - arg_start
+                            let f2_s: u32 = s2
+                            while (f2_s < arg_end && Hal.mem_read(CMD_BUF + f2_s) == 32) { f2_s += 1 }
+                            let f2_e: u32 = f2_s
+                            while (f2_e < arg_end && Hal.mem_read(CMD_BUF + f2_e) != 32) { f2_e += 1 }
+                            let f2_len: u32 = f2_e - f2_s
+                            if f1_len == 0 || f2_len == 0 || f2_e != arg_end {
+                                term_println(mut t, p0, "usage: mv <old> <new>", th.warn_col, th)
+                            } else {
+                                let sid: u32 = fs_find_from_cmd(arg_start, f1_len)
+                                if sid >= FS_MAX_FILES {
+                                    term_println(mut t, p0, "mv: file not found", th.accent_hi, th)
+                                } else if fs_find_from_cmd(f2_s, f2_len) < FS_MAX_FILES {
+                                    term_println(mut t, p0, "mv: target already exists", th.warn_col, th)
+                                } else {
+                                    fs_rename_from_cmd(sid, f2_s, f2_len)
+                                    os.disk_msg = 0
+                                    term_println(mut t, p0, "renamed.", th.ok_col, th)
+                                }
+                            }
+                        } else if cmd_eq(sp, "hexdump") {
+                            let fid: u32 = fs_find_from_cmd(arg_start, arg_len)
+                            if fid >= FS_MAX_FILES {
+                                term_println(mut t, p0, "hexdump: file not found", th.accent_hi, th)
+                            } else {
+                                let sz: u32 = fs_size(fid)
+                                let lim: u32 = if sz > 128 { 128 } else { sz }
+                                let off: u32 = 0
+                                while (off < lim) {
+                                    term_print_hex(mut t, p0, off, 4, th.text_dim, th)
+                                    term_print(mut t, p0, ": ", th.text_dim, th)
+                                    for b_u64 in 0..8 {
+                                        let b: u32 = b_u64.to_u32()
+                                        if off + b < lim {
+                                            term_print_hex(mut t, p0, fs_data_read(fid, off + b), 2, th.text_main, th)
+                                            term_putc(mut t, p0, 32, th.text_dim, th)
+                                        } else {
+                                            term_print(mut t, p0, "   ", th.text_dim, th)
+                                        }
+                                    }
+                                    term_putc(mut t, p0, 124, th.accent_dim, th)
+                                    for b_u64 in 0..8 {
+                                        let b: u32 = b_u64.to_u32()
+                                        if off + b < lim {
+                                            let c: u32 = fs_data_read(fid, off + b)
+                                            term_putc(mut t, p0, if c >= 32 && c <= 126 { c } else { 46 }, th.ok_col, th)
+                                        }
+                                    }
+                                    term_println(mut t, p0, "|", th.accent_dim, th)
+                                    off += 8
+                                }
+                                if sz > 128 { term_println(mut t, p0, "... (first 128 bytes shown)", th.text_dim, th) }
                             }
                         } else if cmd_eq(sp, "keymap") {
                             Hal.set_keymap(if Hal.get_keymap() != 0 { 0 } else { 1 })
@@ -1625,7 +1805,7 @@ pub fn blood_kmain() -> u32 {
                         } else if cmd_eq(sp, "neofetch") || cmd_eq(sp, "info") {
                             term_neofetch(mut t, p0, w, h, os, th)
                         } else if cmd_eq(sp, "uname") {
-                            term_println(mut t, p0, "BloodOS 0.6.0 x86_64 Blood-0.0.28 PIC-IRQ+BloodFS", th.text_main, th)
+                            term_println(mut t, p0, "BloodOS 0.7.0 x86_64 Blood-0.0.28 AHCI+PIC+BloodFS", th.text_main, th)
                         } else if cmd_eq(sp, "uptime") {
                             term_print(mut t, p0, "up ", th.text_dim, th)
                             term_print_u64(mut t, p0, os.uptime_sec.to_u64(), th.ok_col, th)

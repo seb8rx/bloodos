@@ -24,6 +24,18 @@ static volatile struct limine_memmap_request memmap_request = {
     .revision = 0
 };
 
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_hhdm_request hhdm_request = {
+    .id = LIMINE_HHDM_REQUEST,
+    .revision = 0
+};
+
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_kernel_address_request kaddr_request = {
+    .id = LIMINE_KERNEL_ADDRESS_REQUEST,
+    .revision = 0
+};
+
 __attribute__((used, section(".limine_requests_end")))
 static volatile LIMINE_REQUESTS_END_MARKER;
 
@@ -244,7 +256,7 @@ uint32_t hal_memmap_type(uint32_t idx) { return (memmap_request.response && idx 
 
 /* ---- Real PCI Bus Scanner (Ports 0xCF8 / 0xCFC) ---- */
 
-#define MAX_PCI_DEVS 32
+#define MAX_PCI_DEVS 64
 struct PciDev {
     uint8_t bus, slot, func, class_code, subclass;
     uint16_t vendor_id, device_id;
@@ -257,6 +269,13 @@ static uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offs
                     ((uint32_t)func << 8) | ((uint32_t)offset & 0xFCu);
     outl(0xCF8, addr);
     return inl(0xCFC);
+}
+
+static void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint32_t val) {
+    uint32_t addr = (1u << 31) | ((uint32_t)bus << 16) | ((uint32_t)slot << 11) |
+                    ((uint32_t)func << 8) | ((uint32_t)offset & 0xFCu);
+    outl(0xCF8, addr);
+    outl(0xCFC, val);
 }
 
 static void pci_scan_init(void) {
@@ -851,7 +870,7 @@ static void ps2_init(void) {
     g_kbd_head = 0; g_kbd_tail = 0;
 }
 
-/* ---- Static BloodFS Storage (64 KB) + ATA PIO Persistence (LBA 1024..1090) ---- */
+/* ---- Static BloodFS Storage (64 KB) + Native AHCI SATA & ATA PIO Persistence ---- */
 
 static uint8_t g_scratch_mem[65536];
 
@@ -861,9 +880,341 @@ void hal_mem_write(uint32_t idx, uint32_t val) { if (idx < sizeof(g_scratch_mem)
 #define ATA_BASE 0x1F0u
 #define ATA_CTRL 0x3F6u
 #define BLOODFS_LBA_START 1024u /* 512 KB offset: clear of Limine (0..128 KB) & sda1 (LBA 2048 = 1 MB) */
-#define BLOODFS_MAGIC 0x424C4435u /* "BLD5" */
+#define BLOODFS_MAGIC 0x424C4436u /* "BLD6" */
 
-static bool g_disk_ok = false;
+static uint32_t g_disk_mode = 0; /* 0 = RAM-only, 1 = ATA PIO, 2 = Native AHCI SATA */
+static uint64_t g_hhdm_offset = 0;
+static uint64_t g_kern_virt = 0;
+static uint64_t g_kern_phys = 0;
+static uint32_t g_saved_theme = 0;
+static uint32_t g_saved_keymap = 1;
+
+static inline uint64_t virt_to_phys(const void *ptr) {
+    return ((uint64_t)(uintptr_t)ptr - g_kern_virt) + g_kern_phys;
+}
+
+/* ---- Native AHCI SATA DMA Driver (PCI Class 01:06:01 BAR5 UC MMIO) ---- */
+
+static __attribute__((aligned(4096))) uint64_t g_mmio_pd[512];
+static __attribute__((aligned(4096))) uint64_t g_mmio_pt[512];
+static __attribute__((aligned(4096))) uint8_t  g_ahci_clb[1024];
+static __attribute__((aligned(4096))) uint8_t  g_ahci_fb[256];
+static __attribute__((aligned(4096))) uint8_t  g_ahci_ctba[256];
+static __attribute__((aligned(4096))) uint8_t  g_ahci_dma[512];
+static volatile uint32_t *g_ahci_port = NULL;
+
+#define AHCI_MMIO_VBASE 0xFFFFFFFFC0000000ULL
+
+static volatile uint32_t *ahci_map_mmio_uc(uint64_t phys_addr) {
+    uint64_t cr4 = 0, cr3 = 0;
+    __asm__ volatile ("mov %%cr4, %0" : "=r"(cr4));
+    if (cr4 & (1ULL << 12)) return NULL; /* LA57 5-level paging unsupported here */
+    __asm__ volatile ("mov %%cr3, %0" : "=r"(cr3));
+
+    uint64_t *pml4 = (uint64_t *)(uintptr_t)(g_hhdm_offset + (cr3 & 0x000FFFFFFFFFF000ULL));
+    if ((pml4[511] & 1ULL) == 0) return NULL;
+    uint64_t *pdpt = (uint64_t *)(uintptr_t)(g_hhdm_offset + (pml4[511] & 0x000FFFFFFFFFF000ULL));
+
+    uint64_t pd_phys = virt_to_phys(g_mmio_pd);
+    uint64_t pt_phys = virt_to_phys(g_mmio_pt);
+    if ((pdpt[511] & 1ULL) != 0 && (pdpt[511] & 0x000FFFFFFFFFF000ULL) != pd_phys) {
+        return NULL; /* Slot already in use by bootloader */
+    }
+
+    uint64_t page_base = phys_addr & ~0xFFFULL;
+    memset(g_mmio_pd, 0, sizeof(g_mmio_pd));
+    memset(g_mmio_pt, 0, sizeof(g_mmio_pt));
+    /* Map 3 Uncacheable pages (12 KiB: P | RW | PWT | PCD = 0x1B) covering ABAR + up to 0x1100 bytes */
+    g_mmio_pt[0] = (page_base + 0x0000ULL) | 0x1BULL;
+    g_mmio_pt[1] = (page_base + 0x1000ULL) | 0x1BULL;
+    g_mmio_pt[2] = (page_base + 0x2000ULL) | 0x1BULL;
+    g_mmio_pd[0] = pt_phys | 0x03ULL;
+    pdpt[511]    = pd_phys | 0x03ULL;
+
+    __asm__ volatile ("invlpg (%0)" :: "r"(AHCI_MMIO_VBASE + 0x0000ULL) : "memory");
+    __asm__ volatile ("invlpg (%0)" :: "r"(AHCI_MMIO_VBASE + 0x1000ULL) : "memory");
+    __asm__ volatile ("invlpg (%0)" :: "r"(AHCI_MMIO_VBASE + 0x2000ULL) : "memory");
+    __asm__ volatile ("mfence" ::: "memory");
+
+    return (volatile uint32_t *)(uintptr_t)(AHCI_MMIO_VBASE + (phys_addr & 0xFFFULL));
+}
+
+/* AHCI Port Register DWORD indices (base = ABAR + 0x100 + port * 0x80) */
+#define AP_CLB  0x00
+#define AP_CLBU 0x01
+#define AP_FB   0x02
+#define AP_FBU  0x03
+#define AP_IS   0x04
+#define AP_IE   0x05
+#define AP_CMD  0x06
+#define AP_TFD  0x08
+#define AP_SIG  0x09
+#define AP_SSTS 0x0A
+#define AP_SERR 0x0C
+#define AP_CI   0x0E
+
+#define AP_IS_FATAL 0x78000000u /* TFES (30) | HBFS (29) | HBDS (28) | IFS (27) */
+
+static bool ahci_wait_clear_ms(volatile uint32_t *reg, uint32_t mask, uint32_t timeout_ms) {
+    for (uint32_t ms = 0; ms < timeout_ms; ms++) {
+        for (uint32_t spin = 0; spin < 2000; spin++) {
+            if ((*reg & mask) == 0) return true;
+            __asm__ volatile ("pause");
+        }
+        hal_delay_ms(1);
+    }
+    return (*reg & mask) == 0;
+}
+
+static bool ahci_stop_port(volatile uint32_t *p) {
+    p[AP_CMD] &= ~0x01u; /* ST = 0 */
+    (void)p[AP_CMD];
+    if (!ahci_wait_clear_ms(&p[AP_CMD], (1u << 15), 500u)) return false; /* CR == 0 */
+    p[AP_CMD] &= ~0x10u; /* FRE = 0 */
+    (void)p[AP_CMD];
+    return ahci_wait_clear_ms(&p[AP_CMD], (1u << 14), 500u); /* FR == 0 */
+}
+
+static bool ahci_start_port(volatile uint32_t *p) {
+    if (!ahci_wait_clear_ms(&p[AP_CMD], (1u << 15), 500u)) return false;
+    if ((p[AP_TFD] & 0x88u) != 0) return false; /* Must have BSY==0 && DRQ==0 */
+    p[AP_CMD] |= 0x10u; /* FRE = 1 */
+    (void)p[AP_CMD];
+    p[AP_CMD] |= 0x01u; /* ST = 1 */
+    (void)p[AP_CMD];
+    return true;
+}
+
+static void ahci_recover_port(volatile uint32_t *p) {
+    p[AP_CMD] &= ~0x01u; /* ST = 0 */
+    (void)p[AP_CMD];
+    (void)ahci_wait_clear_ms(&p[AP_CMD], (1u << 15), 500u);
+    p[AP_SERR] = 0xFFFFFFFFu;
+    p[AP_IS]   = 0xFFFFFFFFu;
+    if ((p[AP_TFD] & 0x88u) == 0) {
+        p[AP_CMD] |= 0x01u; /* ST = 1 */
+        (void)p[AP_CMD];
+    }
+}
+
+static bool ahci_exec_cmd(uint8_t ata_cmd, uint64_t lba, bool is_write, bool has_data, uint32_t timeout_ms) {
+    if (!g_ahci_port) return false;
+    volatile uint32_t *p = g_ahci_port;
+
+    /* Wait until port is not busy (BSY | DRQ) and slot 0 is free */
+    if (!ahci_wait_clear_ms(&p[AP_TFD], 0x88u, 2000u)) return false;
+    if (!ahci_wait_clear_ms(&p[AP_CI], 1u, 2000u)) return false;
+
+    p[AP_IS] = 0xFFFFFFFFu;
+    memset(g_ahci_clb, 0, 32);
+    memset(g_ahci_ctba, 0, sizeof(g_ahci_ctba));
+
+    /* Command Header slot 0 (32 bytes): CFL=5 dwords, W bit (bit 6), PRDTL = has_data ? 1 : 0 */
+    uint16_t flags = 5u | (is_write ? (1u << 6) : 0u);
+    uint16_t prdtl = has_data ? 1u : 0u;
+    uint64_t ctba_phys = virt_to_phys(g_ahci_ctba);
+    g_ahci_clb[0]  = (uint8_t)(flags & 0xFFu);
+    g_ahci_clb[1]  = (uint8_t)(flags >> 8);
+    g_ahci_clb[2]  = (uint8_t)(prdtl & 0xFFu);
+    g_ahci_clb[3]  = (uint8_t)(prdtl >> 8);
+    g_ahci_clb[8]  = (uint8_t)(ctba_phys & 0xFFu);
+    g_ahci_clb[9]  = (uint8_t)((ctba_phys >> 8) & 0xFFu);
+    g_ahci_clb[10] = (uint8_t)((ctba_phys >> 16) & 0xFFu);
+    g_ahci_clb[11] = (uint8_t)((ctba_phys >> 24) & 0xFFu);
+    g_ahci_clb[12] = (uint8_t)((ctba_phys >> 32) & 0xFFu);
+    g_ahci_clb[13] = (uint8_t)((ctba_phys >> 40) & 0xFFu);
+    g_ahci_clb[14] = (uint8_t)((ctba_phys >> 48) & 0xFFu);
+    g_ahci_clb[15] = (uint8_t)((ctba_phys >> 56) & 0xFFu);
+
+    /* Host-to-Device Register FIS (0x27) at g_ahci_ctba[0..19] */
+    g_ahci_ctba[0]  = 0x27u; /* FIS_TYPE_REG_H2D */
+    g_ahci_ctba[1]  = 0x80u; /* Command bit = 1 */
+    g_ahci_ctba[2]  = ata_cmd;
+    g_ahci_ctba[4]  = (uint8_t)(lba & 0xFFu);
+    g_ahci_ctba[5]  = (uint8_t)((lba >> 8) & 0xFFu);
+    g_ahci_ctba[6]  = (uint8_t)((lba >> 16) & 0xFFu);
+    g_ahci_ctba[7]  = (ata_cmd == 0xECu) ? 0x00u : 0x40u; /* LBA mode */
+    g_ahci_ctba[8]  = (uint8_t)((lba >> 24) & 0xFFu);
+    g_ahci_ctba[9]  = (uint8_t)((lba >> 32) & 0xFFu);
+    g_ahci_ctba[10] = (uint8_t)((lba >> 40) & 0xFFu);
+    g_ahci_ctba[12] = (ata_cmd == 0x25u || ata_cmd == 0x35u) ? 1u : 0u; /* sector count */
+
+    /* PRDT entry 0 at g_ahci_ctba[0x80..0x8F] */
+    if (has_data) {
+        uint64_t dma_phys = virt_to_phys(g_ahci_dma);
+        uint32_t dbc = 511u; /* 512 bytes - 1 */
+        g_ahci_ctba[0x80] = (uint8_t)(dma_phys & 0xFFu);
+        g_ahci_ctba[0x81] = (uint8_t)((dma_phys >> 8) & 0xFFu);
+        g_ahci_ctba[0x82] = (uint8_t)((dma_phys >> 16) & 0xFFu);
+        g_ahci_ctba[0x83] = (uint8_t)((dma_phys >> 24) & 0xFFu);
+        g_ahci_ctba[0x84] = (uint8_t)((dma_phys >> 32) & 0xFFu);
+        g_ahci_ctba[0x85] = (uint8_t)((dma_phys >> 40) & 0xFFu);
+        g_ahci_ctba[0x86] = (uint8_t)((dma_phys >> 48) & 0xFFu);
+        g_ahci_ctba[0x87] = (uint8_t)((dma_phys >> 56) & 0xFFu);
+        g_ahci_ctba[0x8C] = (uint8_t)(dbc & 0xFFu);
+        g_ahci_ctba[0x8D] = (uint8_t)((dbc >> 8) & 0xFFu);
+        g_ahci_ctba[0x8E] = (uint8_t)((dbc >> 16) & 0xFFu);
+        g_ahci_ctba[0x8F] = (uint8_t)((dbc >> 24) & 0xFFu);
+    }
+
+    __asm__ volatile ("mfence" ::: "memory");
+    p[AP_CI] = 1u; /* Issue slot 0 */
+    (void)p[AP_CI];
+
+    bool done = false, fatal = false;
+    for (uint32_t ms = 0; ms < timeout_ms; ms++) {
+        for (uint32_t spin = 0; spin < 2000; spin++) {
+            if ((p[AP_CI] & 1u) == 0) { done = true; break; }
+            if (p[AP_IS] & AP_IS_FATAL) { fatal = true; break; }
+            __asm__ volatile ("pause");
+        }
+        if (done || fatal) break;
+        hal_delay_ms(1);
+    }
+    if (!done || fatal || (p[AP_IS] & AP_IS_FATAL) || (p[AP_TFD] & 0x01u)) {
+        ahci_recover_port(p);
+        return false;
+    }
+    __asm__ volatile ("mfence" ::: "memory");
+    return true;
+}
+
+static bool ahci_read_sector(uint32_t lba, uint8_t *buf) {
+    if (!ahci_exec_cmd(0x25u, (uint64_t)lba, false, true, 5000u)) return false;
+    memcpy(buf, g_ahci_dma, 512);
+    return true;
+}
+
+static bool ahci_write_sector(uint32_t lba, const uint8_t *buf) {
+    memcpy(g_ahci_dma, buf, 512);
+    return ahci_exec_cmd(0x35u, (uint64_t)lba, true, true, 5000u);
+}
+
+static bool ahci_flush(void) {
+    return ahci_exec_cmd(0xEAu, 0, false, false, 15000u);
+}
+
+static bool mbr_lba_gap_safe(const uint8_t *mbr) {
+    if (mbr[510] == 0x55 && mbr[511] == 0xAA) {
+        for (int p = 0; p < 4; p++) {
+            uint32_t off = 446u + (uint32_t)p * 16u;
+            uint32_t pstart = (uint32_t)mbr[off + 8] | ((uint32_t)mbr[off + 9] << 8) |
+                              ((uint32_t)mbr[off + 10] << 16) | ((uint32_t)mbr[off + 11] << 24);
+            uint32_t plen   = (uint32_t)mbr[off + 12] | ((uint32_t)mbr[off + 13] << 8) |
+                              ((uint32_t)mbr[off + 14] << 16) | ((uint32_t)mbr[off + 15] << 24);
+            if (plen > 0 && pstart < 1092u && ((uint64_t)pstart + (uint64_t)plen) > (uint64_t)BLOODFS_LBA_START) {
+                return false;
+            }
+        }
+        return true;
+    }
+    /* Non-MBR disk: only allow if sector 0 is completely zeroed (fresh blank disk) */
+    for (int i = 0; i < 512; i++) {
+        if (mbr[i] != 0) return false;
+    }
+    return true;
+}
+
+static bool ahci_init(void) {
+    if (g_hhdm_offset == 0 || g_kern_virt == 0) return false;
+    for (uint32_t i = 0; i < g_pci_count; i++) {
+        if (g_pci_devs[i].class_code != 0x01 || g_pci_devs[i].subclass != 0x06) continue;
+        uint8_t bus = g_pci_devs[i].bus, slot = g_pci_devs[i].slot, func = g_pci_devs[i].func;
+        uint32_t class_reg = pci_read32(bus, slot, func, 0x08);
+        if (((class_reg >> 8) & 0xFFu) != 0x01u) continue; /* Must be AHCI 1.0 prog_if */
+        uint32_t bar5 = pci_read32(bus, slot, func, 0x24);
+        if ((bar5 & 0x07u) != 0) continue; /* Must be 32-bit MMIO BAR */
+        uint32_t abar_phys = bar5 & 0xFFFFFFF0u;
+        if (abar_phys == 0) continue;
+
+        /* Enable PCI Memory Space + Bus Master */
+        uint32_t pcmd = pci_read32(bus, slot, func, 0x04);
+        pci_write32(bus, slot, func, 0x04, pcmd | 0x06u);
+
+        volatile uint32_t *hba = ahci_map_mmio_uc((uint64_t)abar_phys);
+        if (!hba) continue;
+
+        /* Enable AHCI mode (GHC.AE=1), disable HBA IRQ (GHC.IE=0) */
+        hba[1] = (hba[1] & ~(1u << 1)) | (1u << 31);
+        (void)hba[1];
+        if ((hba[1] & (1u << 31)) == 0) continue;
+        hba[2] = 0xFFFFFFFFu; /* Clear HBA.IS */
+
+        /* AHCI 1.3.1 §10.6.3 BIOS/OS Handoff (BOHC) */
+        uint32_t vs = hba[4];
+        if (vs >= 0x00010200u && (hba[9] & 1u) != 0 && (hba[10] & 1u) != 0) {
+            hba[10] |= (1u << 1); /* BOHC.OOS = 1 */
+            (void)hba[10];
+            if (!ahci_wait_clear_ms(&hba[10], 1u, 25u) && (hba[10] & (1u << 4))) {
+                (void)ahci_wait_clear_ms(&hba[10], 1u, 2000u);
+            }
+        }
+
+        uint32_t cap = hba[0];
+        uint32_t pi  = hba[3]; /* Ports Implemented */
+
+        for (uint32_t port = 0; port < 32; port++) {
+            if ((pi & (1u << port)) == 0) continue;
+            volatile uint32_t *p = (volatile uint32_t *)((uintptr_t)hba + 0x100u + port * 0x80u);
+            uint32_t ssts = p[AP_SSTS];
+            if ((ssts & 0x0Fu) != 3u || ((ssts >> 8) & 0x0Fu) != 1u) continue;
+            if (p[AP_SIG] != 0x00000101u) continue; /* SATA disk only (skip ATAPI/CD-ROM) */
+
+            uint64_t clb_phys  = virt_to_phys(g_ahci_clb);
+            uint64_t fb_phys   = virt_to_phys(g_ahci_fb);
+            uint64_t ctba_phys = virt_to_phys(g_ahci_ctba);
+            uint64_t dma_phys  = virt_to_phys(g_ahci_dma);
+            if ((cap & (1u << 31)) == 0 &&
+                ((clb_phys >> 32) || (fb_phys >> 32) || (ctba_phys >> 32) || (dma_phys >> 32))) {
+                continue; /* HBA does not support 64-bit DMA addresses */
+            }
+
+            if (!ahci_stop_port(p)) continue;
+            memset(g_ahci_clb, 0, sizeof(g_ahci_clb));
+            memset(g_ahci_fb, 0, sizeof(g_ahci_fb));
+            p[AP_CLB]  = (uint32_t)(clb_phys & 0xFFFFFFFFu);
+            p[AP_CLBU] = (uint32_t)(clb_phys >> 32);
+            p[AP_FB]   = (uint32_t)(fb_phys & 0xFFFFFFFFu);
+            p[AP_FBU]  = (uint32_t)(fb_phys >> 32);
+            p[AP_IE]   = 0; /* polled mode, no AHCI IRQ */
+            p[AP_SERR] = 0xFFFFFFFFu;
+            p[AP_IS]   = 0xFFFFFFFFu;
+            if (!ahci_start_port(p)) { ahci_stop_port(p); continue; }
+
+            g_ahci_port = p;
+            /* Verify IDENTIFY + LBA48 + 512B logical sectors + capacity >= 1092 + safe MBR gap */
+            if (!ahci_exec_cmd(0xECu, 0, false, true, 5000u)) {
+                ahci_stop_port(p); g_ahci_port = NULL; continue;
+            }
+            uint16_t w83  = (uint16_t)g_ahci_dma[166] | ((uint16_t)g_ahci_dma[167] << 8);
+            uint16_t w106 = (uint16_t)g_ahci_dma[212] | ((uint16_t)g_ahci_dma[213] << 8);
+            if ((w83 & (1u << 10)) == 0) { /* Must support LBA48 for 0x25/0x35/0xEA */
+                ahci_stop_port(p); g_ahci_port = NULL; continue;
+            }
+            if ((w106 & 0xC000u) == 0x4000u && (w106 & (1u << 12)) != 0) { /* Reject >512B logical sectors (4Kn) */
+                ahci_stop_port(p); g_ahci_port = NULL; continue;
+            }
+            uint32_t lba28 = (uint32_t)g_ahci_dma[120] | ((uint32_t)g_ahci_dma[121] << 8) |
+                             ((uint32_t)g_ahci_dma[122] << 16) | ((uint32_t)g_ahci_dma[123] << 24);
+            uint64_t lba48 = (uint64_t)g_ahci_dma[200] | ((uint64_t)g_ahci_dma[201] << 8) |
+                             ((uint64_t)g_ahci_dma[202] << 16) | ((uint64_t)g_ahci_dma[203] << 24) |
+                             ((uint64_t)g_ahci_dma[204] << 32) | ((uint64_t)g_ahci_dma[205] << 40);
+            if (lba28 < 1092u && lba48 < 1092u) {
+                ahci_stop_port(p); g_ahci_port = NULL; continue;
+            }
+            uint8_t mbr[512];
+            if (!ahci_read_sector(0, mbr) || !mbr_lba_gap_safe(mbr)) {
+                ahci_stop_port(p); g_ahci_port = NULL; continue;
+            }
+
+            g_disk_mode = 2; /* Native AHCI SATA online! */
+            return true;
+        }
+    }
+    return false;
+}
+
+/* ---- Legacy ATA PIO Fallback ---- */
 
 static void ata_delay_400ns(void) {
     for (int i = 0; i < 4; i++) (void)inb(ATA_CTRL);
@@ -883,9 +1234,9 @@ static bool ata_wait_drq(void) {
     for (uint32_t i = 0; i < 200000; i++) {
         uint8_t st = inb(ATA_BASE + 7);
         if (st == 0xFFu || st == 0x00u) return false;
-        if (st & 0x80u) { __asm__ volatile ("pause"); continue; } /* wait BSY=0 first! */
-        if (st & 0x21u) return false; /* ERR or DF */
-        if (st & 0x08u) return true;  /* DRQ */
+        if (st & 0x80u) { __asm__ volatile ("pause"); continue; }
+        if (st & 0x21u) return false;
+        if (st & 0x08u) return true;
         __asm__ volatile ("pause");
     }
     return false;
@@ -899,7 +1250,7 @@ static bool ata_read_sector_raw(uint32_t lba, uint8_t *buf) {
     outb(ATA_BASE + 3, (uint8_t)(lba & 0xFFu));
     outb(ATA_BASE + 4, (uint8_t)((lba >> 8) & 0xFFu));
     outb(ATA_BASE + 5, (uint8_t)((lba >> 16) & 0xFFu));
-    outb(ATA_BASE + 7, 0x20); /* READ SECTORS */
+    outb(ATA_BASE + 7, 0x20);
     ata_delay_400ns();
     if (!ata_wait_drq()) return false;
     for (int i = 0; i < 256; i++) {
@@ -918,7 +1269,7 @@ static bool ata_write_sector_raw(uint32_t lba, const uint8_t *buf) {
     outb(ATA_BASE + 3, (uint8_t)(lba & 0xFFu));
     outb(ATA_BASE + 4, (uint8_t)((lba >> 8) & 0xFFu));
     outb(ATA_BASE + 5, (uint8_t)((lba >> 16) & 0xFFu));
-    outb(ATA_BASE + 7, 0x30); /* WRITE SECTORS */
+    outb(ATA_BASE + 7, 0x30);
     ata_delay_400ns();
     if (!ata_wait_drq()) return false;
     for (int i = 0; i < 256; i++) {
@@ -932,54 +1283,62 @@ static bool ata_flush(void) {
     if (!ata_wait_not_busy(200000)) return false;
     outb(ATA_BASE + 6, 0xE0);
     ata_delay_400ns();
-    outb(ATA_BASE + 7, 0xE7); /* CACHE FLUSH */
+    outb(ATA_BASE + 7, 0xE7);
     ata_delay_400ns();
     return ata_wait_not_busy(1000000) && ((inb(ATA_BASE + 7) & 0x21u) == 0);
 }
 
 static void ata_init(void) {
-    g_disk_ok = false;
-    outb(ATA_CTRL, 0x02); /* disable ATA IRQ */
-    outb(ATA_BASE + 6, 0xA0); /* select primary master first */
+    outb(ATA_CTRL, 0x02);
+    outb(ATA_BASE + 6, 0xA0);
     ata_delay_400ns();
     uint8_t st = inb(ATA_BASE + 7);
     if (st == 0xFFu || st == 0x00u) return;
-
     outb(ATA_BASE + 2, 0); outb(ATA_BASE + 3, 0); outb(ATA_BASE + 4, 0); outb(ATA_BASE + 5, 0);
-    outb(ATA_BASE + 7, 0xEC); /* IDENTIFY */
+    outb(ATA_BASE + 7, 0xEC);
     ata_delay_400ns();
     if (!ata_wait_not_busy(200000)) return;
-    if (inb(ATA_BASE + 4) != 0 || inb(ATA_BASE + 5) != 0) return; /* ATAPI/non-ATA */
+    if (inb(ATA_BASE + 4) != 0 || inb(ATA_BASE + 5) != 0) return;
     if (!ata_wait_drq()) return;
-
     uint16_t id[256];
     for (int i = 0; i < 256; i++) id[i] = inw(ATA_BASE);
-
-    /* Verify LBA support (word 49 bit 9) and capacity >= 1092 sectors */
     if ((id[49] & (1u << 9)) == 0) return;
     uint32_t lba28 = (uint32_t)id[60] | ((uint32_t)id[61] << 16);
     if (lba28 < 1092u) return;
-
-    /* Verify MBR partition table does not overlap LBA 1024..1090 */
     uint8_t mbr[512];
-    if (!ata_read_sector_raw(0, mbr)) return;
-    if (mbr[510] == 0x55 && mbr[511] == 0xAA) {
-        for (int p = 0; p < 4; p++) {
-            uint32_t off = 446u + (uint32_t)p * 16u;
-            uint32_t pstart = (uint32_t)mbr[off + 8] | ((uint32_t)mbr[off + 9] << 8) |
-                              ((uint32_t)mbr[off + 10] << 16) | ((uint32_t)mbr[off + 11] << 24);
-            uint32_t plen   = (uint32_t)mbr[off + 12] | ((uint32_t)mbr[off + 13] << 8) |
-                              ((uint32_t)mbr[off + 14] << 16) | ((uint32_t)mbr[off + 15] << 24);
-            if (plen > 0 && pstart < 1092u && ((uint64_t)pstart + (uint64_t)plen) > (uint64_t)BLOODFS_LBA_START) {
-                return; /* unsafe overlap with existing partition */
-            }
-        }
-    }
-    g_disk_ok = true;
+    if (!ata_read_sector_raw(0, mbr) || !mbr_lba_gap_safe(mbr)) return;
+    g_disk_mode = 1;
 }
 
-static uint32_t bloodfs_checksum(const uint8_t *meta, const uint8_t *data) {
+static void disk_init(void) {
+    g_disk_mode = 0;
+    if (!ahci_init()) {
+        ata_init();
+    }
+}
+
+static bool disk_read_sector(uint32_t lba, uint8_t *buf) {
+    if (g_disk_mode == 2) return ahci_read_sector(lba, buf);
+    if (g_disk_mode == 1) return ata_read_sector_raw(lba, buf);
+    return false;
+}
+
+static bool disk_write_sector(uint32_t lba, const uint8_t *buf) {
+    if (g_disk_mode == 2) return ahci_write_sector(lba, buf);
+    if (g_disk_mode == 1) return ata_write_sector_raw(lba, buf);
+    return false;
+}
+
+static bool disk_flush(void) {
+    if (g_disk_mode == 2) return ahci_flush();
+    if (g_disk_mode == 1) return ata_flush();
+    return false;
+}
+
+static uint32_t bloodfs_checksum(const uint8_t *meta, const uint8_t *data, uint8_t theme_id, uint8_t keymap) {
     uint32_t h = 2166136261u;
+    h ^= theme_id; h *= 16777619u;
+    h ^= keymap;   h *= 16777619u;
     for (uint32_t i = 0; i < 1024; i++) { h ^= meta[i]; h *= 16777619u; }
     for (uint32_t i = 0; i < 32768; i++) { h ^= data[i]; h *= 16777619u; }
     return h;
@@ -993,43 +1352,53 @@ static inline uint32_t get_le32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-uint32_t hal_disk_present(void) { return g_disk_ok ? 1u : 0u; }
+uint32_t hal_disk_present(void) { return g_disk_mode; } /* 0=RAM, 1=ATA, 2=AHCI */
+uint32_t hal_disk_saved_theme(void)  { return g_saved_theme; }
+uint32_t hal_disk_saved_keymap(void) { return g_saved_keymap; }
 
-uint32_t hal_disk_save(void) {
-    if (!g_disk_ok) return 0;
-    /* Write payload first, then commit header + single flush */
+uint32_t hal_disk_save(uint32_t theme_id) {
+    if (g_disk_mode == 0) return 0;
     for (uint32_t s = 0; s < 2; s++) {
-        if (!ata_write_sector_raw(BLOODFS_LBA_START + 1u + s, &g_scratch_mem[1024 + s * 512])) return 0;
+        if (!disk_write_sector(BLOODFS_LBA_START + 1u + s, &g_scratch_mem[1024 + s * 512])) return 0;
     }
     for (uint32_t s = 0; s < 64; s++) {
-        if (!ata_write_sector_raw(BLOODFS_LBA_START + 3u + s, &g_scratch_mem[4096 + s * 512])) return 0;
+        if (!disk_write_sector(BLOODFS_LBA_START + 3u + s, &g_scratch_mem[4096 + s * 512])) return 0;
     }
     uint8_t hdr[512];
     memset(hdr, 0, sizeof(hdr));
+    uint8_t tid = (uint8_t)(theme_id & 3u);
+    uint8_t km  = (uint8_t)(g_keymap ? 1u : 0u);
     put_le32(hdr, BLOODFS_MAGIC);
-    put_le32(hdr + 4, bloodfs_checksum(&g_scratch_mem[1024], &g_scratch_mem[4096]));
-    if (!ata_write_sector_raw(BLOODFS_LBA_START, hdr)) return 0;
-    return ata_flush() ? 1u : 0u;
+    put_le32(hdr + 4, bloodfs_checksum(&g_scratch_mem[1024], &g_scratch_mem[4096], tid, km));
+    hdr[8] = tid;
+    hdr[9] = km;
+    if (!disk_write_sector(BLOODFS_LBA_START, hdr)) return 0;
+    return disk_flush() ? 1u : 0u;
 }
 
 static uint8_t g_stage_meta[1024];
 static uint8_t g_stage_data[32768];
 
 uint32_t hal_disk_load(void) {
-    if (!g_disk_ok) return 0;
+    if (g_disk_mode == 0) return 0;
     uint8_t hdr[512];
-    if (!ata_read_sector_raw(BLOODFS_LBA_START, hdr)) return 0;
+    if (!disk_read_sector(BLOODFS_LBA_START, hdr)) return 0;
     if (get_le32(hdr) != BLOODFS_MAGIC) return 0;
     uint32_t saved_csum = get_le32(hdr + 4);
+    uint8_t tid = hdr[8] & 3u;
+    uint8_t km  = hdr[9] ? 1u : 0u;
     for (uint32_t s = 0; s < 2; s++) {
-        if (!ata_read_sector_raw(BLOODFS_LBA_START + 1u + s, &g_stage_meta[s * 512])) return 0;
+        if (!disk_read_sector(BLOODFS_LBA_START + 1u + s, &g_stage_meta[s * 512])) return 0;
     }
     for (uint32_t s = 0; s < 64; s++) {
-        if (!ata_read_sector_raw(BLOODFS_LBA_START + 3u + s, &g_stage_data[s * 512])) return 0;
+        if (!disk_read_sector(BLOODFS_LBA_START + 3u + s, &g_stage_data[s * 512])) return 0;
     }
-    if (bloodfs_checksum(g_stage_meta, g_stage_data) != saved_csum) return 0;
+    if (bloodfs_checksum(g_stage_meta, g_stage_data, tid, km) != saved_csum) return 0;
     memcpy(&g_scratch_mem[1024], g_stage_meta, 1024);
     memcpy(&g_scratch_mem[4096], g_stage_data, 32768);
+    g_saved_theme  = tid;
+    g_saved_keymap = km;
+    g_keymap       = km;
     return 1;
 }
 
@@ -1285,11 +1654,17 @@ void _start(void) {
     g_native_rgb = (g_r_shift == 16 && g_g_shift == 8 && g_b_shift == 0);
     g_use_bb = ((uint64_t)g_fb_w * (uint64_t)g_fb_h <= MAX_BB_PIXELS);
 
+    if (hhdm_request.response) g_hhdm_offset = hhdm_request.response->offset;
+    if (kaddr_request.response) {
+        g_kern_virt = kaddr_request.response->virtual_base;
+        g_kern_phys = kaddr_request.response->physical_base;
+    }
+
     idt_init();
     memmap_init();
     pci_scan_init();
     cpu_brand_init();
-    ata_init();
+    disk_init(); /* Probes Native AHCI SATA first, then legacy ATA PIO */
     pic_and_pit_init(); /* PIC/PIT must be initialized BEFORE ps2_init enables IRQ1/IRQ12 */
     ps2_init();
 
@@ -1303,7 +1678,7 @@ void _start(void) {
     delay_ms_pit2(5);
     g_irq0_alive = (g_ticks_ms != t0);
 
-    serial_puts("[BloodOS] v0.6.0 IRQ0/1/12 + DE/US + ATA PIO HAL ready -> blood_kmain\n");
+    serial_puts("[BloodOS] v0.7.0 IRQ0/1/12 + DE/US + Native AHCI/ATA HAL ready -> blood_kmain\n");
     (void)blood_kmain();
     hal_halt();
 }
