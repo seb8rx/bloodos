@@ -867,6 +867,9 @@ uint32_t hal_poll_key(void) {
             if (sc == 0x26) return 143; /* Ctrl+L */
             if (sc == 0x2E) return 144; /* Ctrl+C */
             if (sc == 0x2F) return 147; /* Ctrl+V */
+            if (sc == 0x21) return 148; /* Ctrl+F */
+            if (sc == 0x20) return 149; /* Ctrl+D */
+            if (sc == 0x13) return 150; /* Ctrl+R */
             continue;
         }
         char c = 0;

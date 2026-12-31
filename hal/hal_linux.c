@@ -544,6 +544,9 @@ static void poll_evdev(void) {
                     else if (ev.code == KEY_L) kbd_push(143);
                     else if (ev.code == KEY_C) kbd_push(144);
                     else if (ev.code == KEY_V) kbd_push(147);
+                    else if (ev.code == KEY_F) kbd_push(148);
+                    else if (ev.code == KEY_D) kbd_push(149);
+                    else if (ev.code == KEY_R) kbd_push(150);
                     continue;
                 }
                 if (ev.code < 128) {
@@ -939,8 +942,10 @@ static uint32_t html_clean_for_bloodweb(const uint8_t *src, uint32_t slen, uint8
                     else if (ci_tag(t, tlen, "/ul")) emit = "</ul>";
                     else if (ci_tag(t, tlen, "b") || ci_tag(t, tlen, "strong")) emit = "<b>";
                     else if (ci_tag(t, tlen, "/b") || ci_tag(t, tlen, "/strong")) emit = "</b>";
-                    else if (ci_tag(t, tlen, "code")) emit = "<code>";
-                    else if (ci_tag(t, tlen, "/code")) emit = "</code>";
+                    else if (ci_tag(t, tlen, "code") || ci_tag(t, tlen, "pre")) emit = "<code>";
+                    else if (ci_tag(t, tlen, "/code") || ci_tag(t, tlen, "/pre")) emit = "</code>";
+                    else if (ci_tag(t, tlen, "blockquote")) emit = "<blockquote>";
+                    else if (ci_tag(t, tlen, "/blockquote")) emit = "</blockquote>";
                     else if (ci_tag(t, tlen, "tr")) emit = "<tr>";
                     else if (ci_tag(t, tlen, "/tr")) emit = "</tr>";
                     else if (ci_tag(t, tlen, "td")) emit = "<td>";
@@ -1012,7 +1017,7 @@ uint32_t hal_net_http_get(uint32_t url_off, uint32_t url_len, uint32_t dst_off, 
         if (devnull >= 0) { dup2(devnull, STDERR_FILENO); close(devnull); }
         execlp("curl", "curl", "-sSLg", "--max-time", "8", "--max-redirs", "5",
                "--proto", "=http,https", "--proto-redir", "=http,https",
-               "-A", "Mozilla/5.0 (BloodOS 1.2)", "--", url, (char *)NULL);
+               "-A", "Mozilla/5.0 (BloodOS 1.3)", "--", url, (char *)NULL);
         execlp("wget", "wget", "-q", "-T", "8", "--max-redirect=5", "-O", "-", "--", url, (char *)NULL);
         _exit(127);
     }

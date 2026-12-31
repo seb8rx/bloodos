@@ -107,6 +107,9 @@ const KEY_CTRL_C: u32 = 144
 const KEY_PGUP: u32   = 145
 const KEY_PGDN: u32   = 146
 const KEY_CTRL_V: u32 = 147
+const KEY_CTRL_F: u32 = 148
+const KEY_CTRL_D: u32 = 149
+const KEY_CTRL_R: u32 = 150
 
 // 256 KB Static Kernel Memory Layout (zero heap, disk-compatible):
 // [0..63]          Current shell command buffer (max 48 chars)
@@ -139,12 +142,14 @@ const SECTOR_BUF: u32     = 156160
 const WEB_URL_BUF: u32    = 160000
 const WEB_URL_MAX: u32    = 118
 const WEB_TMP_URL: u32    = 160128
-const WEB_HIST_BASE: u32  = 160384
-const WEB_HIST_MAX: u32   = 4
-const WEB_LINKS_BASE: u32 = 160896
-const WEB_LINKS_MAX: u32  = 32
 const WEB_PAGE_BUF: u32   = 165000
 const WEB_PAGE_CAP: u32   = 32768
+const WEB_HIST_BASE: u32  = 198000
+const WEB_HIST_MAX: u32   = 12
+const WEB_FIND_BUF: u32   = 199600
+const WEB_FIND_MAX: u32   = 32
+const WEB_LINKS_BASE: u32 = 200000
+const WEB_LINKS_MAX: u32  = 64
 
 const CALC_LIMIT: i64   = 999999999999
 
@@ -226,6 +231,9 @@ struct OsState {
     web_link_cnt: u32
     web_page_len: u32
     web_scroll: u32
+    web_find_open: u32
+    web_find_len: u32
+    web_find_hits: u32
     hover_bar: u32     // 0=none, 1..5=WS, 6=B, 7=KM, 8=Tile, 9=Theme, 10=Lock, 11=Reboot, 12=Power
     toast_id: u32      // 0=none, 1..10=message id
     toast_ttl: u32     // seconds remaining
@@ -541,7 +549,7 @@ fn draw_boot_splash(w: u32, h: u32, th: Theme) needs { Hal } {
     let tx: u32 = if cx > 84 { cx - 84 } else { 16 }
     draw_text_trans(tx, by + 98, "BloodOS", th.text_main, 3)
     let sx: u32 = if cx > 120 { cx - 120 } else { 16 }
-    draw_text_trans(sx, by + 150, "v1.2.0  |  Bare-Metal Blood OS", th.text_dim, 1)
+    draw_text_trans(sx, by + 150, "v1.3.0  |  Bare-Metal Blood OS", th.text_dim, 1)
 
     let bar_w: u32 = 280
     let bar_x: u32 = if cx > 140 { cx - 140 } else { 16 }
@@ -728,6 +736,8 @@ fn toast_text(id: u32) -> str {
     else if id == 8 { "File deleted from BloodFS" }
     else if id == 9 { "Copied line to clipboard" }
     else if id == 10 { "Pasted from clipboard" }
+    else if id == 11 { "Bookmarked to BloodFS!" }
+    else if id == 12 { "URL already bookmarked" }
     else { "" }
 }
 
@@ -1002,7 +1012,7 @@ fn pci_device_label(ven: u32, dev: u32, cls: u32, sub: u32) -> str {
 
 fn term_neofetch(mut t: TermState, p: Pane, w: u32, h: u32, os: OsState, th: Theme) needs { Hal } {
     term_print(mut t, p, " +-----+ ", th.accent, th)
-    term_println(mut t, p, "BloodOS v1.2.0 Bare-Metal", th.text_main, th)
+    term_println(mut t, p, "BloodOS v1.3.0 Bare-Metal", th.text_main, th)
     term_print(mut t, p, " | ### | ", th.accent, th)
     term_println(mut t, p, "-------------------------", th.accent_dim, th)
     term_print(mut t, p, " | # # | ", th.accent, th)
@@ -1155,7 +1165,7 @@ fn draw_sys_pane(p: Pane, focused: bool, w: u32, h: u32, os: OsState, th: Theme)
     Hal.fill_rounded_rect(p.cx, p.cy, p.cw, 136, 10, th.card_bg)
     Hal.draw_rect(p.cx, p.cy, p.cw, 136, th.border_dim)
     draw_text_trans(p.cx + 14, p.cy + 12, "SYSTEM OVERVIEW", th.accent_hi, 1)
-    draw_text_trans(p.cx + 14, p.cy + 36, "OS:    BloodOS v1.2.0 (Blood)", th.text_main, 1)
+    draw_text_trans(p.cx + 14, p.cy + 36, "OS:    BloodOS v1.3.0 (Blood)", th.text_main, 1)
     draw_text_trans(p.cx + 14, p.cy + 58, "CPU:   ", th.text_dim, 1)
     let n: u32 = Hal.cpu_brand_len()
     for i in 0..n {
@@ -1887,12 +1897,159 @@ fn web_hist_restore(mut os: OsState, idx: u32) needs { Hal } {
     os.web_hist_idx = idx
 }
 
+fn fs_find_str(name: str) -> u32 needs { Hal } {
+    let nl: u32 = name.len().to_u32()
+    for id in 0..FS_MAX_FILES {
+        if fs_used(id) != 0 && fs_name_len(id) == nl {
+            let ok: bool = true
+            for ci in 0..nl {
+                if fs_name_byte(id, ci) != name.byte(ci.to_u64()).to_u32() { ok = false }
+            }
+            if ok { return id }
+        }
+    }
+    FS_MAX_FILES
+}
+
+fn web_add_bookmark(os: OsState) -> u32 needs { Hal } {
+    if os.web_url_len == 0 { return 0 }
+    let fid: u32 = fs_find_str("bookmarks.txt")
+    if fid >= FS_MAX_FILES {
+        fid = fs_create_str("bookmarks.txt", "")
+    }
+    if fid >= FS_MAX_FILES { return 0 }
+    let sz: u32 = fs_size(fid)
+    // Check if URL already exists on its own line
+    let pos: u32 = 0
+    while (pos < sz) {
+        let le: u32 = pos
+        while (le < sz && fs_data_read(fid, le) != 10) { le += 1 }
+        if le - pos == os.web_url_len {
+            let same: bool = true
+            for ci in 0..os.web_url_len {
+                if fs_data_read(fid, pos + ci) != Hal.mem_read(WEB_URL_BUF + ci) { same = false }
+            }
+            if same { return 2 }
+        }
+        pos = if le < sz { le + 1 } else { sz }
+    }
+    let need_nl: u32 = if sz > 0 && fs_data_read(fid, sz - 1) != 10 { 1 } else { 0 }
+    if sz + need_nl + os.web_url_len + 1 > FS_FILE_CAP { return 0 }
+    if need_nl != 0 {
+        fs_data_write(fid, sz, 10)
+        sz += 1
+    }
+    for ci in 0..os.web_url_len {
+        fs_data_write(fid, sz + ci, Hal.mem_read(WEB_URL_BUF + ci))
+    }
+    fs_data_write(fid, sz + os.web_url_len, 10)
+    fs_set_size(fid, sz + os.web_url_len + 1)
+    let _ = Hal.disk_save(os.theme_id)
+    1
+}
+
+fn web_find_match_at(pos: u32, plen: u32, flen: u32) -> bool needs { Hal } {
+    if flen == 0 || pos + flen > plen { return false }
+    for i in 0..flen {
+        let pc: u32 = Hal.mem_read(WEB_PAGE_BUF + pos + i)
+        if pc == 60 { return false }
+        if ascii_lower(pc) != ascii_lower(Hal.mem_read(WEB_FIND_BUF + i)) { return false }
+    }
+    true
+}
+
+fn web_find_jump_next(mut os: OsState, vw: u32) needs { Hal } {
+    if os.web_find_len == 0 || os.web_page_len == 0 { return }
+    let plen: u32 = os.web_page_len
+    let max_x: u32 = if vw > 52 { vw - 44 } else { 200 }
+    let cx: u32 = 0
+    let v_y: u32 = 14
+    let mode_h1: u32 = 0
+    let mode_skip: u32 = 0
+    let first_y: u32 = 0xFFFFFFFF
+    let next_y: u32 = 0xFFFFFFFF
+    let i: u32 = 0
+    while (i < plen) {
+        let ch: u32 = Hal.mem_read(WEB_PAGE_BUF + i)
+        if ch == 60 {
+            let close: u32 = i + 1
+            while (close < plen && Hal.mem_read(WEB_PAGE_BUF + close) != 62) { close += 1 }
+            if web_tag_match(i + 1, close, "h1") { if cx > 0 { cx = 0; v_y += 22 }; mode_h1 = 1 }
+            else if web_tag_match(i + 1, close, "/h1") { mode_h1 = 0; cx = 0; v_y += 36 }
+            else if web_tag_match(i + 1, close, "h2") || web_tag_match(i + 1, close, "h3") { if cx > 0 { cx = 0; v_y += 22 } }
+            else if web_tag_match(i + 1, close, "/h2") || web_tag_match(i + 1, close, "/h3") { cx = 0; v_y += 24 }
+            else if web_tag_match(i + 1, close, "p") || web_tag_match(i + 1, close, "ul") || web_tag_match(i + 1, close, "table") || web_tag_match(i + 1, close, "li") || web_tag_match(i + 1, close, "tr") || web_tag_match(i + 1, close, "blockquote") { if cx > 0 { cx = 0; v_y += 20 } }
+            else if web_tag_match(i + 1, close, "/p") || web_tag_match(i + 1, close, "br") || web_tag_match(i + 1, close, "/ul") || web_tag_match(i + 1, close, "/table") || web_tag_match(i + 1, close, "/tr") || web_tag_match(i + 1, close, "/li") || web_tag_match(i + 1, close, "/blockquote") { cx = 0; v_y += 20 }
+            else if web_tag_match(i + 1, close, "hr") { if cx > 0 { cx = 0; v_y += 22 }; v_y += 14 }
+            else if web_tag_match(i + 1, close, "style") || web_tag_match(i + 1, close, "script") || web_tag_match(i + 1, close, "title") { mode_skip = 1 }
+            else if web_tag_match(i + 1, close, "/style") || web_tag_match(i + 1, close, "/script") || web_tag_match(i + 1, close, "/title") { mode_skip = 0 }
+            i = if close < plen { close + 1 } else { plen }
+        } else if mode_skip != 0 {
+            i += 1
+        } else if ch == 10 {
+            if cx > 0 { cx = 0; v_y += if mode_h1 != 0 { 34 } else { 20 } }
+            i += 1
+        } else if ch >= 32 && ch <= 126 {
+            if web_find_match_at(i, plen, os.web_find_len) {
+                if first_y == 0xFFFFFFFF { first_y = v_y }
+                if next_y == 0xFFFFFFFF && v_y > os.web_scroll + 24 { next_y = v_y }
+            }
+            let sc: u32 = if mode_h1 != 0 { 2 } else { 1 }
+            if cx + 8 * sc > max_x { cx = 0; v_y += if mode_h1 != 0 { 34 } else { 20 } }
+            cx += 8 * sc
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    let target: u32 = if next_y != 0xFFFFFFFF { next_y } else { first_y }
+    if target != 0xFFFFFFFF {
+        let s: u32 = if target >= 20 { target - 20 } else { 0 }
+        os.web_scroll = if s > 8000 { 8000 } else { s }
+    }
+}
+
 fn web_load_current(mut os: OsState) needs { Hal } {
     let plen: u32 = 0
     if web_url_eq(os, "blood://home") {
-        web_page_puts(mut plen, "<h1>BloodWeb Browser</h1><p>A bare-metal HTML &amp; hypertext browser written <b>100% in Blood</b> with zero heap allocation.</p><hr><h2>Quick Navigation</h2><li><a href=\"blood://sys\">blood://sys</a> - Live Hardware &amp; AHCI Storage Report</li><li><a href=\"blood://files\">blood://files</a> - Browse BloodFS v2 Disk Files</li><li><a href=\"file://index.html\">file://index.html</a> - Open editable HTML page from disk</li><li><a href=\"http://info.cern.ch\">http://info.cern.ch</a> - Live Web over AR8152 Ethernet</li><li><a href=\"blood://docs\">blood://docs</a> - BloodOS v1.0.0 User Manual</li><hr><h2>Supported HTML Tags</h2><p>Renders <code>&lt;h1&gt;</code>, <code>&lt;h2&gt;</code>, <code>&lt;p&gt;</code>, <code>&lt;b&gt;</code>, <code>&lt;code&gt;</code>, <code>&lt;ul&gt;</code>, <code>&lt;li&gt;</code>, <code>&lt;table&gt;</code>, <code>&lt;hr&gt;</code>, and clickable <code>&lt;a href=\"...\"&gt;</code> links directly to the 32bpp framebuffer.</p>")
+        web_page_puts(mut plen, "<h1>BloodWeb v4</h1><p>A fast HTML &amp; hypertext browser written <b>100% in Blood</b> with zero heap allocation, persistent bookmarks, in-page Find, and live Wi-Fi/HTTPS.</p><hr><h2>Live Web &amp; Fast Readers</h2><li><a href=\"https://news.ycombinator.com\">Hacker News</a> - Live tech news &amp; discussions</li><li><a href=\"http://68k.news\">68k.news</a> - Ultra-fast retro world news reader</li><li><a href=\"https://en.m.wikipedia.org/wiki/Operating_system\">Wikipedia</a> - Mobile Wikipedia (or type <code>w topic</code> in URL bar)</li><li><a href=\"https://lobste.rs\">Lobsters</a> - Computing &amp; systems links</li><li><a href=\"http://info.cern.ch\">info.cern.ch</a> - First website ever (works on bare-metal Ethernet)</li><hr><h2>Local BloodOS Pages</h2><li><a href=\"blood://bookmarks\">blood://bookmarks</a> - Your saved BloodFS bookmarks (<code>Ctrl+D</code> to add)</li><li><a href=\"blood://sys\">blood://sys</a> - Live Hardware &amp; AHCI Storage Report</li><li><a href=\"blood://files\">blood://files</a> - Browse BloodFS v2 Disk Files</li><li><a href=\"file://index.html\">file://index.html</a> - Open editable HTML page from disk</li><li><a href=\"blood://docs\">blood://docs</a> - BloodOS v1.3.0 User Manual</li><hr><h2>Shortcuts</h2><p><code>Ctrl+L</code> URL/Search | <code>Ctrl+F</code> Find in page | <code>Ctrl+D</code> Bookmark | <code>Ctrl+R</code> Reload | <code>Space</code>/<code>PgDn</code> Scroll | <code>Backspace</code> Back</p>")
+    } else if web_url_eq(os, "blood://bookmarks") {
+        web_page_puts(mut plen, "<h1>Saved Bookmarks</h1><p>Persisted in <code>bookmarks.txt</code> on BloodFS. Press <code>Ctrl+D</code> or click <b>+BM</b> on any page to save it.</p><hr>")
+        let fid: u32 = fs_find_str("bookmarks.txt")
+        let cnt: u32 = 0
+        if fid < FS_MAX_FILES {
+            let sz: u32 = fs_size(fid)
+            let pos: u32 = 0
+            while (pos < sz) {
+                let le: u32 = pos
+                while (le < sz && fs_data_read(fid, le) != 10) { le += 1 }
+                if le > pos {
+                    web_page_puts(mut plen, "<li><a href=\"")
+                    for ci in pos..le {
+                        let bc: u32 = fs_data_read(fid, ci)
+                        if bc != 34 && bc != 60 && bc != 62 && bc != 13 { web_page_putc(mut plen, bc) }
+                    }
+                    web_page_puts(mut plen, "\">")
+                    for ci in pos..le {
+                        let bc: u32 = fs_data_read(fid, ci)
+                        if bc == 60 { web_page_puts(mut plen, "&lt;") }
+                        else if bc == 62 { web_page_puts(mut plen, "&gt;") }
+                        else if bc == 38 { web_page_puts(mut plen, "&amp;") }
+                        else if bc == 34 { web_page_puts(mut plen, "&quot;") }
+                        else if bc >= 32 && bc <= 126 { web_page_putc(mut plen, bc) }
+                    }
+                    web_page_puts(mut plen, "</a></li>")
+                    cnt += 1
+                }
+                pos = if le < sz { le + 1 } else { sz }
+            }
+        }
+        if cnt == 0 {
+            web_page_puts(mut plen, "<p>No bookmarks saved yet. Visit any page and press <code>Ctrl+D</code>!</p>")
+        }
+        web_page_puts(mut plen, "<hr><p><a href=\"blood://home\">Back to Home</a></p>")
     } else if web_url_eq(os, "blood://docs") {
-        web_page_puts(mut plen, "<h1>BloodOS v1.0.0 Manual</h1><p>Bare-metal x86_64 OS written in Blood (0 B heap, Limine v9).</p><hr><h2>Workspaces &amp; Shortcuts</h2><li><code>F1</code> DEV: Scrolling Terminal (PgUp/PgDn) + System Monitor</li><li><code>F2</code> FILE: BloodFS v2 (32x4KB) + Cursor Text Editor (<code>Ctrl+S</code>)</li><li><code>F3</code> HW: PCI Vendor/Device Inspector + Limine Memory Map</li><li><code>F4</code> TOOL: Calculator + RTC Clock, Timezone &amp; Brightness</li><li><code>F5</code> WEB: BloodWeb HTML Browser | <code>F8</code> Command Launcher</li><hr><h2>Shell Power Tools</h2><p>Try <code>ls</code>, <code>cat</code>, <code>wc</code>, <code>grep</code>, <code>find</code>, <code>net</code>, <code>bright 80</code>, <code>beep</code>, <code>tz +1</code>, <code>open http://info.cern.ch</code>, and <code>save</code>.</p><p><a href=\"blood://home\">Back to Home</a></p>")
+        web_page_puts(mut plen, "<h1>BloodOS v1.3.0 Manual</h1><p>Bare-metal x86_64 OS written in Blood (0 B heap, Limine v9).</p><hr><h2>Workspaces &amp; Shortcuts</h2><li><code>F1</code> DEV: Scrolling Terminal (PgUp/PgDn) + System Monitor</li><li><code>F2</code> FILE: BloodFS v2 (32x4KB) + Cursor Text Editor (<code>Ctrl+S</code>)</li><li><code>F3</code> HW: PCI Vendor/Device Inspector + Limine Memory Map</li><li><code>F4</code> TOOL: Calculator + RTC Clock, Timezone &amp; Brightness</li><li><code>F5</code> WEB: BloodWeb v4 Browser (<code>Ctrl+L</code>/<code>Ctrl+F</code>/<code>Ctrl+D</code>/<code>Ctrl+R</code>) | <code>F8</code> Launcher</li><hr><h2>Shell Power Tools</h2><p>Try <code>ls</code>, <code>cat</code>, <code>wc</code>, <code>grep</code>, <code>find</code>, <code>net</code>, <code>bright 80</code>, <code>beep</code>, <code>tz +1</code>, <code>open http://68k.news</code>, and <code>save</code>.</p><p><a href=\"blood://home\">Back to Home</a></p>")
     } else if web_url_eq(os, "blood://sys") {
         web_page_puts(mut plen, "<h1>Live System Report</h1><hr><h2>Hardware</h2><li>CPU: <b>")
         let clen: u32 = Hal.cpu_brand_len()
@@ -1965,7 +2122,29 @@ fn web_load_current(mut os: OsState) needs { Hal } {
         else { web_page_puts(mut plen, "Invalid URL") }
         web_page_puts(mut plen, "</b></li><p>Tip: run <code>net</code> in Terminal (F1) to check network status.</p><p><a href=\"blood://home\">Back to Home</a></p>")
     } else if web_url_starts(os, "https://") {
-        web_page_puts(mut plen, "<h1>HTTPS Requires Wi-Fi Edition</h1><p>Boot <b>BloodOS v1.2.0 (Wi-Fi Edition)</b> from Limine to browse live <code>https://</code> sites over Wi-Fi, or try <code>http://info.cern.ch</code> on wired Ethernet.</p><p><a href=\"blood://home\">Back to Home</a></p>")
+        web_page_puts(mut plen, "<h1>HTTPS Requires Wi-Fi Edition</h1><p>Boot <b>BloodOS v1.3.0 (Wi-Fi Edition)</b> from Limine to browse live <code>https://</code> sites over Wi-Fi, or try <code>http://info.cern.ch</code> on wired Ethernet.</p><p><a href=\"blood://home\">Back to Home</a></p>")
+    } else if Hal.net_is_wifi() != 0 && os.web_url_len > 2 && web_url_starts(os, "w ") {
+        // Wikipedia quick search: "w <topic>"
+        let pfx: str = "https://en.m.wikipedia.org/w/index.php?search="
+        let pl: u32 = pfx.len().to_u32()
+        let out_l: u32 = 0
+        for pi in 0..pl { Hal.mem_write(WEB_TMP_URL + out_l, pfx.byte(pi.to_u64()).to_u32()); out_l += 1 }
+        for qi in 2..os.web_url_len {
+            if out_l < 180 {
+                let c: u32 = Hal.mem_read(WEB_URL_BUF + qi)
+                if c == 32 { Hal.mem_write(WEB_TMP_URL + out_l, 43); out_l += 1 }
+                else if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95 {
+                    Hal.mem_write(WEB_TMP_URL + out_l, c); out_l += 1
+                }
+            }
+        }
+        let got: u32 = Hal.net_http_get(WEB_TMP_URL, out_l, WEB_PAGE_BUF, WEB_PAGE_CAP)
+        if got != 0xFFFFFFFF {
+            os.web_page_len = got
+            os.web_scroll = 0
+            return
+        }
+        web_page_puts(mut plen, "<h1>Wikipedia Search Failed</h1><p>Could not reach Wikipedia over Wi-Fi.</p><p><a href=\"blood://home\">Back to Home</a></p>")
     } else if Hal.net_is_wifi() != 0 && os.web_url_len > 0 {
         // Smart URL bar: domain with '.' and no spaces -> https://<domain>, else DuckDuckGo Lite search!
         let has_dot: bool = false
@@ -2064,17 +2243,19 @@ fn web_prefix_match(pos: u32, plen: u32, s: str) -> bool needs { Hal } {
 fn draw_web_body(p: Pane, mut os: OsState, th: Theme) needs { Hal } {
     Hal.fill_rect(p.cx, p.cy, p.cw, p.ch, th.win_bg)
 
-    // Row 1: Browser Toolbar: [<] [>] [Home] [URL Bar] [Go]
+    // Row 1: Browser Toolbar: [<] [>] [R] [Home] [URL Bar] [Go] [+BM] [Find] [^] [v]
     let ty: u32 = p.cy
-    Hal.fill_rounded_rect(p.cx, ty, 30, 28, 6, th.card_bg)
-    draw_text_trans(p.cx + 11, ty + 6, "<", if os.web_hist_idx > 0 { th.text_main } else { th.text_dim }, 1)
-    Hal.fill_rounded_rect(p.cx + 34, ty, 30, 28, 6, th.card_bg)
-    draw_text_trans(p.cx + 45, ty + 6, ">", if os.web_hist_idx + 1 < os.web_hist_len { th.text_main } else { th.text_dim }, 1)
-    Hal.fill_rounded_rect(p.cx + 68, ty, 52, 28, 6, th.card_bg)
-    draw_text_trans(p.cx + 78, ty + 6, "Home", th.accent_hi, 1)
+    Hal.fill_rounded_rect(p.cx, ty, 28, 28, 6, th.card_bg)
+    draw_text_trans(p.cx + 10, ty + 6, "<", if os.web_hist_idx > 0 { th.text_main } else { th.text_dim }, 1)
+    Hal.fill_rounded_rect(p.cx + 32, ty, 28, 28, 6, th.card_bg)
+    draw_text_trans(p.cx + 42, ty + 6, ">", if os.web_hist_idx + 1 < os.web_hist_len { th.text_main } else { th.text_dim }, 1)
+    Hal.fill_rounded_rect(p.cx + 64, ty, 28, 28, 6, th.card_bg)
+    draw_text_trans(p.cx + 74, ty + 6, "R", th.text_main, 1)
+    Hal.fill_rounded_rect(p.cx + 96, ty, 46, 28, 6, th.card_bg)
+    draw_text_trans(p.cx + 103, ty + 6, "Home", th.accent_hi, 1)
 
-    let url_x: u32 = p.cx + 126
-    let url_w: u32 = if p.cw > 256 { p.cw - 248 } else { 120 }
+    let url_x: u32 = p.cx + 148
+    let url_w: u32 = if p.cw > 476 { p.cw - 356 } else { 120 }
     Hal.fill_rounded_rect(url_x, ty, url_w, 28, 6, th.bg_void)
     Hal.draw_rect(url_x, ty, url_w, 28, if os.web_url_focus != 0 { th.accent } else { th.border_dim })
     let max_uc: u32 = if url_w > 24 { (url_w - 20) / 8 } else { 10 }
@@ -2087,95 +2268,141 @@ fn draw_web_body(p: Pane, mut os: OsState, th: Theme) needs { Hal } {
     }
 
     let go_x: u32 = url_x + url_w + 6
-    Hal.fill_rounded_rect(go_x, ty, 46, 28, 6, th.accent)
-    draw_text_trans(go_x + 15, ty + 6, "Go", 0xFFFFFF, 1)
-    // Scroll Up/Down buttons [^] [v]
-    Hal.fill_rounded_rect(go_x + 52, ty, 30, 28, 6, th.card_bg)
-    draw_text_trans(go_x + 63, ty + 6, "^", th.text_main, 1)
-    Hal.fill_rounded_rect(go_x + 86, ty, 30, 28, 6, th.card_bg)
-    draw_text_trans(go_x + 97, ty + 6, "v", th.text_main, 1)
+    Hal.fill_rounded_rect(go_x, ty, 38, 28, 6, th.accent)
+    draw_text_trans(go_x + 11, ty + 6, "Go", 0xFFFFFF, 1)
+    Hal.fill_rounded_rect(go_x + 44, ty, 40, 28, 6, th.card_bg)
+    draw_text_trans(go_x + 52, ty + 6, "+BM", th.warn_col, 1)
+    Hal.fill_rounded_rect(go_x + 88, ty, 44, 28, 6, if os.web_find_open != 0 { th.pill_act } else { th.card_bg })
+    draw_text_trans(go_x + 94, ty + 6, "Find", if os.web_find_open != 0 { th.accent_hi } else { th.text_main }, 1)
+    Hal.fill_rounded_rect(go_x + 136, ty, 28, 28, 6, th.card_bg)
+    draw_text_trans(go_x + 146, ty + 6, "^", th.text_main, 1)
+    Hal.fill_rounded_rect(go_x + 168, ty, 28, 28, 6, th.card_bg)
+    draw_text_trans(go_x + 178, ty + 6, "v", th.text_main, 1)
 
-    // Row 2: Bookmarks bar (6 bookmarks)
+    // Row 2: Quick Bookmarks Bar (8 pills on Wi-Fi, 6 unique pills on bare-metal)
     let by: u32 = ty + 34
-    for bi_u64 in 0..6 {
+    let is_wifi: bool = Hal.net_is_wifi() != 0
+    let bm_cnt: u64 = if is_wifi { 8 } else { 6 }
+    for bi_u64 in 0..bm_cnt {
         let bi: u32 = bi_u64.to_u32()
-        let bx: u32 = p.cx + bi * 96
-        if bx + 90 <= p.cx + p.cw {
-            Hal.fill_rounded_rect(bx, by, 90, 22, 5, th.card_bg)
-            let blbl: str = if bi == 0 { "Home" } else if bi == 1 { "Docs" } else if bi == 2 { "System" } else if bi == 3 { "Files" } else if bi == 4 { "index.html" } else if Hal.net_is_wifi() != 0 { "HN Live" } else { "cern.ch" }
-            draw_text_trans(bx + 8, by + 3, blbl, if bi == 5 { th.ok_col } else { th.text_dim }, 1)
+        let bx: u32 = p.cx + bi * 92
+        if bx + 86 <= p.cx + p.cw {
+            Hal.fill_rounded_rect(bx, by, 86, 22, 5, th.card_bg)
+            let blbl: str = if bi == 0 { "Home" }
+                else if bi == 1 { "Bookmarks" }
+                else if bi == 2 { if is_wifi { "HN Live" } else { "cern.ch" } }
+                else if bi == 3 { if is_wifi { "68k News" } else { "index.html" } }
+                else if bi == 4 { if is_wifi { "Wikipedia" } else { "Files" } }
+                else if bi == 5 { if is_wifi { "Lobsters" } else { "System" } }
+                else if bi == 6 { "Files" }
+                else { "System" }
+            let bcol: u32 = if bi == 1 { th.warn_col } else if (is_wifi && bi >= 2 && bi <= 5) || (!is_wifi && bi == 2) { th.ok_col } else { th.text_dim }
+            draw_text_trans(bx + 7, by + 3, blbl, bcol, 1)
         }
+    }
+
+    // Optional Row 2.5: Inline Find Bar (Ctrl+F)
+    let vy: u32 = by + 28
+    if os.web_find_open != 0 {
+        let fy: u32 = by + 26
+        Hal.fill_rounded_rect(p.cx, fy, 280, 24, 5, th.bg_void)
+        Hal.draw_rect(p.cx, fy, 280, 24, th.accent)
+        draw_text_trans(p.cx + 8, fy + 4, "Find:", th.accent_hi, 1)
+        for fi in 0..os.web_find_len {
+            if fi < 27 {
+                Hal.draw_char_trans(p.cx + 52 + fi * 8, fy + 4, Hal.mem_read(WEB_FIND_BUF + fi), th.text_main, 1)
+            }
+        }
+        let cur_fi: u32 = if os.web_find_len < 27 { os.web_find_len } else { 27 }
+        Hal.fill_rounded_rect(p.cx + 52 + cur_fi * 8, fy + 4, 2, 15, 1, th.accent_hi)
+
+        Hal.fill_rounded_rect(p.cx + 286, fy, 52, 24, 5, th.card_bg)
+        draw_text_trans(p.cx + 296, fy + 4, "Next", th.text_main, 1)
+        Hal.fill_rounded_rect(p.cx + 344, fy, 28, 24, 5, th.card_bg)
+        draw_text_trans(p.cx + 354, fy + 4, "X", th.warn_col, 1)
+        vy = by + 54
     }
 
     // Row 3: HTML Viewport (scrollable via os.web_scroll virtual Y offset)
     let vx: u32 = p.cx
-    let vy: u32 = by + 28
     let vw: u32 = p.cw
-    let vh: u32 = if p.ch > 68 { p.ch - 68 } else { 120 }
+    let top_used: u32 = vy - p.cy
+    let vh: u32 = if p.ch > top_used + 40 { p.ch - top_used } else { 120 }
     Hal.fill_rounded_rect(vx, vy, vw, vh, 10, th.card_bg)
     Hal.draw_rect(vx, vy, vw, vh, th.border_dim)
 
     // Render HTML from WEB_PAGE_BUF[0..web_page_len] using virtual Y (v_y)
     os.web_link_cnt = 0
+    os.web_find_hits = 0
     let plen: u32 = os.web_page_len
-    let cx: u32 = vx + 18
+    let base_x: u32 = vx + 18
+    let cx: u32 = base_x
     let v_y: u32 = 14
     let scroll_y: u32 = os.web_scroll
-    let max_x: u32 = vx + vw - 18
+    let max_x: u32 = if vw > 44 { vx + vw - 26 } else { vx + vw - 10 }
     let vis_h: u32 = if vh > 24 { vh - 22 } else { 60 }
 
     let mode_h1: u32 = 0
     let mode_h2: u32 = 0
     let mode_b: u32  = 0
     let mode_code: u32 = 0
+    let mode_quote: u32 = 0
     let mode_skip: u32 = 0
     let in_link: u32 = 0
     let link_href_s: u32 = 0
     let link_href_l: u32 = 0
     let link_x0: u32 = 0
     let link_vy0: u32 = 0
+    let find_hl_rem: u32 = 0
 
     let i: u32 = 0
     while (i < plen && v_y < scroll_y + vis_h) {
         let ch: u32 = Hal.mem_read(WEB_PAGE_BUF + i)
+        let left_m: u32 = if mode_quote != 0 { base_x + 18 } else { base_x }
         if ch == 60 { // '<' HTML tag
+            find_hl_rem = 0
             let close: u32 = i + 1
             while (close < plen && Hal.mem_read(WEB_PAGE_BUF + close) != 62) { close += 1 }
             if web_tag_match(i + 1, close, "h1") {
-                if cx > vx + 18 { cx = vx + 18; v_y += 22 }
+                if cx > left_m { cx = left_m; v_y += 22 }
                 mode_h1 = 1
             } else if web_tag_match(i + 1, close, "/h1") {
-                mode_h1 = 0; cx = vx + 18; v_y += 36
+                mode_h1 = 0; cx = left_m; v_y += 36
             } else if web_tag_match(i + 1, close, "h2") || web_tag_match(i + 1, close, "h3") {
-                if cx > vx + 18 { cx = vx + 18; v_y += 22 }
+                if cx > left_m { cx = left_m; v_y += 22 }
                 mode_h2 = 1
             } else if web_tag_match(i + 1, close, "/h2") || web_tag_match(i + 1, close, "/h3") {
-                mode_h2 = 0; cx = vx + 18; v_y += 24
+                mode_h2 = 0; cx = left_m; v_y += 24
+            } else if web_tag_match(i + 1, close, "blockquote") {
+                if cx > left_m { v_y += 20 }
+                mode_quote = 1; cx = base_x + 18
+            } else if web_tag_match(i + 1, close, "/blockquote") {
+                mode_quote = 0; cx = base_x; v_y += 22
             } else if web_tag_match(i + 1, close, "p") || web_tag_match(i + 1, close, "ul") || web_tag_match(i + 1, close, "table") {
-                if cx > vx + 18 { cx = vx + 18; v_y += 20 }
+                if cx > left_m { cx = left_m; v_y += 20 }
             } else if web_tag_match(i + 1, close, "/p") || web_tag_match(i + 1, close, "br") || web_tag_match(i + 1, close, "/ul") || web_tag_match(i + 1, close, "/table") || web_tag_match(i + 1, close, "/tr") {
-                cx = vx + 18; v_y += 22
+                cx = left_m; v_y += 22
             } else if web_tag_match(i + 1, close, "tr") {
-                if cx > vx + 18 { cx = vx + 18; v_y += 20 }
+                if cx > left_m { cx = left_m; v_y += 20 }
             } else if web_tag_match(i + 1, close, "td") || web_tag_match(i + 1, close, "th") {
-                if cx > vx + 18 && cx + 24 < max_x { cx += 16 }
+                if cx > left_m && cx + 24 < max_x { cx += 16 }
                 if web_tag_match(i + 1, close, "th") { mode_b = 1 }
             } else if web_tag_match(i + 1, close, "/th") {
                 mode_b = 0
             } else if web_tag_match(i + 1, close, "hr") {
-                if cx > vx + 18 { cx = vx + 18; v_y += 22 }
-                if v_y >= scroll_y && (v_y - scroll_y) + 6 < vh {
-                    Hal.fill_rect(vx + 18, vy + (v_y - scroll_y) + 4, vw - 36, 1, th.border_dim)
+                if cx > left_m { cx = left_m; v_y += 22 }
+                if vw > 44 && v_y >= scroll_y && (v_y - scroll_y) + 6 < vh {
+                    Hal.fill_rect(vx + 18, vy + (v_y - scroll_y) + 4, vw - 44, 1, th.border_dim)
                 }
                 v_y += 14
             } else if web_tag_match(i + 1, close, "li") {
-                if cx > vx + 18 { cx = vx + 18; v_y += 20 }
+                if cx > left_m { cx = left_m; v_y += 20 }
                 if v_y >= scroll_y && (v_y - scroll_y) + 12 < vh {
-                    Hal.fill_rounded_rect(vx + 22, vy + (v_y - scroll_y) + 6, 5, 5, 2, th.accent)
+                    Hal.fill_rounded_rect(left_m + 4, vy + (v_y - scroll_y) + 6, 5, 5, 2, th.accent)
                 }
-                cx = vx + 34
+                cx = left_m + 16
             } else if web_tag_match(i + 1, close, "/li") {
-                cx = vx + 18; v_y += 20
+                cx = left_m; v_y += 20
             } else if web_tag_match(i + 1, close, "b") || web_tag_match(i + 1, close, "strong") {
                 mode_b = 1
             } else if web_tag_match(i + 1, close, "/b") || web_tag_match(i + 1, close, "/strong") {
@@ -2184,12 +2411,11 @@ fn draw_web_body(p: Pane, mut os: OsState, th: Theme) needs { Hal } {
                 mode_skip = 1
             } else if web_tag_match(i + 1, close, "/style") || web_tag_match(i + 1, close, "/script") || web_tag_match(i + 1, close, "/title") {
                 mode_skip = 0
-            } else if web_tag_match(i + 1, close, "code") {
+            } else if web_tag_match(i + 1, close, "code") || web_tag_match(i + 1, close, "pre") {
                 mode_code = 1
-            } else if web_tag_match(i + 1, close, "/code") {
+            } else if web_tag_match(i + 1, close, "/code") || web_tag_match(i + 1, close, "/pre") {
                 mode_code = 0
             } else if web_tag_match(i + 1, close, "a") {
-                // Find href="..." or href='...' specifically inside <a ...>
                 let k: u32 = i + 2
                 while (k + 6 < close) {
                     if web_prefix_match(k, close, "href=") {
@@ -2222,7 +2448,7 @@ fn draw_web_body(p: Pane, mut os: OsState, th: Theme) needs { Hal } {
             i = if close < plen { close + 1 } else { plen }
         } else if mode_skip != 0 {
             i += 1
-        } else if ch == 38 { // '&' HTML entities (&lt; &gt; &amp; &quot; &#39; &apos; &nbsp;)
+        } else if ch == 38 { // '&' HTML entities
             let out_c: u32 = 38
             if web_prefix_match(i + 1, plen, "lt;") { out_c = 60; i += 4 }
             else if web_prefix_match(i + 1, plen, "gt;") { out_c = 62; i += 4 }
@@ -2241,46 +2467,54 @@ fn draw_web_body(p: Pane, mut os: OsState, th: Theme) needs { Hal } {
                     Hal.fill_rect(link_x0, sy_l + 16, lw, 1, th.info_col)
                     web_record_link(mut os, link_x0, sy_l, lw, 18, link_href_s, link_href_l)
                 }
-                cx = vx + 18; v_y += if mode_h1 != 0 { 34 } else { 20 }
+                cx = left_m; v_y += if mode_h1 != 0 { 34 } else { 20 }
                 if in_link != 0 { link_x0 = cx; link_vy0 = v_y }
             }
             if v_y >= scroll_y && (v_y - scroll_y) + 16 * sc <= vh - 6 {
                 let sy_c: u32 = vy + (v_y - scroll_y)
+                if mode_quote != 0 && cx == left_m { Hal.fill_rect(base_x + 4, sy_c, 3, 16, th.accent) }
                 if mode_code != 0 { Hal.fill_rect(cx, sy_c, 8, 16, th.bg_void) }
                 Hal.draw_char_trans(cx, sy_c, out_c, fg, sc)
             }
             cx += 8 * sc
         } else if ch == 10 {
-            if cx > vx + 18 {
+            find_hl_rem = 0
+            if cx > left_m {
                 if in_link != 0 && cx > link_x0 && link_vy0 >= scroll_y && (link_vy0 - scroll_y) + 18 < vh {
                     let sy_l: u32 = vy + (link_vy0 - scroll_y)
                     let lw: u32 = cx - link_x0
                     Hal.fill_rect(link_x0, sy_l + 16, lw, 1, th.info_col)
                     web_record_link(mut os, link_x0, sy_l, lw, 18, link_href_s, link_href_l)
                 }
-                cx = vx + 18; v_y += if mode_h1 != 0 { 34 } else { 20 }
+                cx = left_m; v_y += if mode_h1 != 0 { 34 } else { 20 }
                 if in_link != 0 { link_x0 = cx; link_vy0 = v_y }
             }
             i += 1
         } else if ch >= 32 && ch <= 126 {
+            if os.web_find_open != 0 && os.web_find_len > 0 && find_hl_rem == 0 {
+                if web_find_match_at(i, plen, os.web_find_len) {
+                    find_hl_rem = os.web_find_len
+                    os.web_find_hits += 1
+                }
+            }
             let sc: u32 = if mode_h1 != 0 { 2 } else { 1 }
-            let fg: u32 = if in_link != 0 { th.info_col } else if mode_h1 != 0 || mode_h2 != 0 { th.accent_hi } else if mode_code != 0 { th.ok_col } else if mode_b != 0 { 0xFFFFFF } else { th.text_main }
-            // Word-boundary wrap: if at start of a word and it won't fit on this line, wrap early
-            if ch != 32 && cx > vx + 18 && (i == 0 || Hal.mem_read(WEB_PAGE_BUF + i - 1) == 32 || Hal.mem_read(WEB_PAGE_BUF + i - 1) == 62) {
+            let fg: u32 = if find_hl_rem > 0 { 0x09090B } else if in_link != 0 { th.info_col } else if mode_h1 != 0 || mode_h2 != 0 { th.accent_hi } else if mode_code != 0 { th.ok_col } else if mode_b != 0 { 0xFFFFFF } else { th.text_main }
+            // Word-boundary wrap
+            if ch != 32 && cx > left_m && (i == 0 || Hal.mem_read(WEB_PAGE_BUF + i - 1) == 32 || Hal.mem_read(WEB_PAGE_BUF + i - 1) == 62) {
                 let wl: u32 = 0
                 while (i + wl < plen && wl < 24) {
                     let wc: u32 = Hal.mem_read(WEB_PAGE_BUF + i + wl)
                     if wc <= 32 || wc == 60 { break }
                     wl += 1
                 }
-                if wl > 0 && cx + wl * 8 * sc > max_x && vx + 18 + wl * 8 * sc <= max_x {
+                if wl > 0 && cx + wl * 8 * sc > max_x && left_m + wl * 8 * sc <= max_x {
                     if in_link != 0 && cx > link_x0 && link_vy0 >= scroll_y && (link_vy0 - scroll_y) + 18 < vh {
                         let sy_l: u32 = vy + (link_vy0 - scroll_y)
                         let lw: u32 = cx - link_x0
                         Hal.fill_rect(link_x0, sy_l + 16, lw, 1, th.info_col)
                         web_record_link(mut os, link_x0, sy_l, lw, 18, link_href_s, link_href_l)
                     }
-                    cx = vx + 18; v_y += if mode_h1 != 0 { 34 } else { 20 }
+                    cx = left_m; v_y += if mode_h1 != 0 { 34 } else { 20 }
                     if in_link != 0 { link_x0 = cx; link_vy0 = v_y }
                 }
             }
@@ -2291,24 +2525,47 @@ fn draw_web_body(p: Pane, mut os: OsState, th: Theme) needs { Hal } {
                     Hal.fill_rect(link_x0, sy_l + 16, lw, 1, th.info_col)
                     web_record_link(mut os, link_x0, sy_l, lw, 18, link_href_s, link_href_l)
                 }
-                cx = vx + 18; v_y += if mode_h1 != 0 { 34 } else { 20 }
+                cx = left_m; v_y += if mode_h1 != 0 { 34 } else { 20 }
                 if in_link != 0 { link_x0 = cx; link_vy0 = v_y }
             }
             if v_y >= scroll_y && (v_y - scroll_y) + 16 * sc <= vh - 6 {
                 let sy_c: u32 = vy + (v_y - scroll_y)
-                if mode_code != 0 { Hal.fill_rect(cx, sy_c, 8, 16, th.bg_void) }
+                if mode_quote != 0 && cx == left_m { Hal.fill_rect(base_x + 4, sy_c, 3, 16, th.accent) }
+                if find_hl_rem > 0 { Hal.fill_rect(cx, sy_c, 8 * sc, 16 * sc, 0xF59E0B) }
+                else if mode_code != 0 { Hal.fill_rect(cx, sy_c, 8, 16, th.bg_void) }
                 Hal.draw_char_trans(cx, sy_c, ch, fg, sc)
             }
+            if find_hl_rem > 0 { find_hl_rem -= 1 }
             cx += 8 * sc
             i += 1
         } else {
             i += 1
         }
     }
+
+    // Draw live Find hit counter on the Find bar now that os.web_find_hits is known
+    if os.web_find_open != 0 && os.web_find_len > 0 {
+        let fy: u32 = by + 26
+        let fx: u32 = draw_u64_trans(p.cx + 382, fy + 4, os.web_find_hits.to_u64(), if os.web_find_hits > 0 { th.ok_col } else { th.warn_col }, 1)
+        draw_text_trans(fx + 6, fy + 4, "visible hits (Enter = Next)", th.text_dim, 1)
+    }
+
+    // Right-edge vertical scrollbar
+    if vh > 36 && vw > 20 {
+        let sbx: u32 = vx + vw - 10
+        let sby: u32 = vy + 10
+        let sbh: u32 = vh - 20
+        Hal.fill_rounded_rect(sbx, sby, 5, sbh, 2, th.bg_void)
+        let thumb_h: u32 = if sbh > 48 { 40 } else { 16 }
+        let max_off: u32 = if sbh > thumb_h { sbh - thumb_h } else { 1 }
+        let clamped_s: u32 = if os.web_scroll > 8000 { 8000 } else { os.web_scroll }
+        let thumb_y: u32 = sby + (clamped_s * max_off) / 8000
+        Hal.fill_rounded_rect(sbx, thumb_y, 5, thumb_h, 2, th.accent)
+    }
 }
 
 fn draw_web_pane(p: Pane, mut os: OsState, th: Theme) needs { Hal } {
-    draw_pane_frame(p, "BloodWeb Browser", "100% Blood HTML Engine", true, th)
+    draw_pane_frame(p, "BloodWeb v4", "100% Blood HTML Engine", true, th)
     draw_web_body(p, mut os, th)
 }
 
@@ -2592,7 +2849,7 @@ pub fn blood_kmain() -> u32 {
     provide { Hal } {
         let w: u32 = Hal.fb_width()
         let h: u32 = Hal.fb_height()
-        serial_print("[BloodOS] Starting BloodOS v1.2.0...\n")
+        serial_print("[BloodOS] Starting BloodOS v1.3.0...\n")
 
         let loaded: u32 = Hal.disk_load()
         if loaded == 0 {
@@ -2617,6 +2874,7 @@ pub fn blood_kmain() -> u32 {
             last_tick_sec: Hal.ticks_ms() / 1000, telem_head: 0, disk_msg: 0,
             web_url_len: 0, web_url_focus: 0, web_hist_len: 0, web_hist_idx: 0,
             web_link_cnt: 0, web_page_len: 0, web_scroll: 0,
+            web_find_open: 0, web_find_len: 0, web_find_hits: 0,
             hover_bar: 0, toast_id: 0, toast_ttl: 0, clip_len: 0
         }
         web_navigate_str(mut os, "blood://home")
@@ -2878,60 +3136,89 @@ pub fn blood_kmain() -> u32 {
                         }
                     }
 
-                    // BloodWeb Browser clicks (Workspace 4)
+                    // BloodWeb v4 Browser clicks (Workspace 4)
                     if os.ws == 4 {
                         let ty: u32 = p0.cy
-                        let url_x: u32 = p0.cx + 126
-                        let url_w: u32 = if p0.cw > 256 { p0.cw - 248 } else { 120 }
+                        let url_x: u32 = p0.cx + 148
+                        let url_w: u32 = if p0.cw > 476 { p0.cw - 356 } else { 120 }
                         let go_x: u32 = url_x + url_w + 6
                         let by: u32 = ty + 34
+                        let fy: u32 = by + 26
                         let redrawn: bool = false
 
                         if my >= ty && my <= ty + 28 {
-                            if mx >= p0.cx && mx <= p0.cx + 30 {
+                            if mx >= p0.cx && mx <= p0.cx + 28 {
                                 if os.web_hist_idx > 0 {
                                     web_hist_restore(mut os, os.web_hist_idx - 1)
                                     web_load_current(mut os)
                                     os.web_url_focus = 0
                                     redrawn = true
                                 }
-                            } else if mx >= p0.cx + 34 && mx <= p0.cx + 64 {
+                            } else if mx >= p0.cx + 32 && mx <= p0.cx + 60 {
                                 if os.web_hist_idx + 1 < os.web_hist_len {
                                     web_hist_restore(mut os, os.web_hist_idx + 1)
                                     web_load_current(mut os)
                                     os.web_url_focus = 0
                                     redrawn = true
                                 }
-                            } else if mx >= p0.cx + 68 && mx <= p0.cx + 120 {
+                            } else if mx >= p0.cx + 64 && mx <= p0.cx + 92 {
+                                web_load_current(mut os)
+                                os.web_url_focus = 0
+                                redrawn = true
+                            } else if mx >= p0.cx + 96 && mx <= p0.cx + 142 {
                                 web_navigate_str(mut os, "blood://home")
                                 os.web_url_focus = 0
                                 redrawn = true
                             } else if mx >= url_x && mx <= url_x + url_w {
                                 os.web_url_focus = 1
                                 redrawn = true
-                            } else if mx >= go_x && mx <= go_x + 46 {
+                            } else if mx >= go_x && mx <= go_x + 38 {
                                 os.web_url_focus = 0
                                 web_hist_push(mut os)
                                 web_load_current(mut os)
                                 redrawn = true
-                            } else if mx >= go_x + 52 && mx <= go_x + 82 {
-                                os.web_scroll = if os.web_scroll >= 60 { os.web_scroll - 60 } else { 0 }
+                            } else if mx >= go_x + 44 && mx <= go_x + 84 {
+                                let bm_res: u32 = web_add_bookmark(os)
+                                if bm_res == 1 { show_toast(mut os, 11, w, h, th) }
+                                else if bm_res == 2 { show_toast(mut os, 12, w, h, th) }
+                            } else if mx >= go_x + 88 && mx <= go_x + 132 {
+                                os.web_find_open = if os.web_find_open == 0 { 1 } else { 0 }
+                                os.web_url_focus = 0
                                 redrawn = true
-                            } else if mx >= go_x + 86 && mx <= go_x + 116 {
-                                if os.web_scroll < 2000 { os.web_scroll += 60 }
+                            } else if mx >= go_x + 136 && mx <= go_x + 164 {
+                                os.web_scroll = if os.web_scroll >= 80 { os.web_scroll - 80 } else { 0 }
+                                redrawn = true
+                            } else if mx >= go_x + 168 && mx <= go_x + 196 {
+                                if os.web_scroll < 8000 { os.web_scroll += 80 }
                                 redrawn = true
                             }
-                        } else if my >= by && my <= by + 22 && mx >= p0.cx && mx < p0.cx + 6 * 96 {
-                            let bi: u32 = (mx - p0.cx) / 96
-                            if bi == 0 { web_navigate_str(mut os, "blood://home") }
-                            else if bi == 1 { web_navigate_str(mut os, "blood://docs") }
-                            else if bi == 2 { web_navigate_str(mut os, "blood://sys") }
-                            else if bi == 3 { web_navigate_str(mut os, "blood://files") }
-                            else if bi == 4 { web_navigate_str(mut os, "file://index.html") }
-                            else if Hal.net_is_wifi() != 0 { web_navigate_str(mut os, "https://news.ycombinator.com") }
-                            else { web_navigate_str(mut os, "http://info.cern.ch") }
-                            os.web_url_focus = 0
-                            redrawn = true
+                        } else if my >= by && my <= by + 22 && mx >= p0.cx && mx < p0.cx + 8 * 92 {
+                            let bi: u32 = (mx - p0.cx) / 92
+                            let is_wifi: bool = Hal.net_is_wifi() != 0
+                            let bm_max: u32 = if is_wifi { 8 } else { 6 }
+                            if bi < bm_max && (mx - p0.cx) % 92 <= 86 && p0.cx + bi * 92 + 86 <= p0.cx + p0.cw {
+                                if bi == 0 { web_navigate_str(mut os, "blood://home") }
+                                else if bi == 1 { web_navigate_str(mut os, "blood://bookmarks") }
+                                else if bi == 2 { if is_wifi { web_navigate_str(mut os, "https://news.ycombinator.com") } else { web_navigate_str(mut os, "http://info.cern.ch") } }
+                                else if bi == 3 { if is_wifi { web_navigate_str(mut os, "http://68k.news") } else { web_navigate_str(mut os, "file://index.html") } }
+                                else if bi == 4 { if is_wifi { web_navigate_str(mut os, "https://en.m.wikipedia.org/wiki/Operating_system") } else { web_navigate_str(mut os, "blood://files") } }
+                                else if bi == 5 { if is_wifi { web_navigate_str(mut os, "https://lobste.rs") } else { web_navigate_str(mut os, "blood://sys") } }
+                                else if bi == 6 { web_navigate_str(mut os, "blood://files") }
+                                else { web_navigate_str(mut os, "blood://sys") }
+                                os.web_url_focus = 0
+                                redrawn = true
+                            }
+                        } else if os.web_find_open != 0 && my >= fy && my <= fy + 24 {
+                            if mx >= p0.cx + 286 && mx <= p0.cx + 338 {
+                                web_find_jump_next(mut os, p0.cw)
+                                redrawn = true
+                            } else if mx >= p0.cx + 344 && mx <= p0.cx + 372 {
+                                os.web_find_open = 0
+                                redrawn = true
+                            } else {
+                                os.web_url_focus = 0
+                                redrawn = true
+                            }
                         } else {
                             // Check clickable HTML <a href="..."> links
                             if os.web_url_focus != 0 { os.web_url_focus = 0; redrawn = true }
@@ -3071,7 +3358,7 @@ pub fn blood_kmain() -> u32 {
                         if t.cmd_len == 0 {
                             // no-op
                         } else if cmd_eq(sp, "help") {
-                            term_println(mut t, p0, "BloodOS v1.2.0 Shell Commands:", th.accent_hi, th)
+                            term_println(mut t, p0, "BloodOS v1.3.0 Shell Commands:", th.accent_hi, th)
                             term_println(mut t, p0, "  ls | cat | wc | stat | head | tail | grep | find | run <f>", th.text_main, th)
                             term_println(mut t, p0, "  touch | rm | edit | cp | mv | write | echo | hexdump | diskdump", th.text_main, th)
                             term_println(mut t, p0, "  net | open <url> | tz <+N> | bright <20..100> | beep [Hz]", th.text_main, th)
@@ -3872,6 +4159,20 @@ pub fn blood_kmain() -> u32 {
                         os.web_url_focus = 1
                         draw_web_body(p0, mut os, th)
                         Hal.present_rect(p0.cx, p0.cy, p0.cw, 34)
+                    } else if key == KEY_CTRL_F {
+                        os.web_find_open = if os.web_find_open == 0 { 1 } else { 0 }
+                        os.web_url_focus = 0
+                        draw_web_body(p0, mut os, th)
+                        Hal.present_rect(p0.cx, p0.cy, p0.cw, p0.ch)
+                    } else if key == KEY_CTRL_D {
+                        let bm_res: u32 = web_add_bookmark(os)
+                        if bm_res == 1 { show_toast(mut os, 11, w, h, th) }
+                        else if bm_res == 2 { show_toast(mut os, 12, w, h, th) }
+                    } else if key == KEY_CTRL_R {
+                        os.web_url_focus = 0
+                        web_load_current(mut os)
+                        draw_web_body(p0, mut os, th)
+                        Hal.present_rect(p0.cx, p0.cy, p0.cw, p0.ch)
                     } else if os.web_url_focus != 0 {
                         if key == 10 {
                             os.web_url_focus = 0
@@ -3907,17 +4208,47 @@ pub fn blood_kmain() -> u32 {
                                 Hal.present_rect(p0.cx, p0.cy, p0.cw, 34)
                             }
                         }
+                    } else if os.web_find_open != 0 {
+                        if key == 27 {
+                            os.web_find_open = 0
+                            draw_web_body(p0, mut os, th)
+                            Hal.present_rect(p0.cx, p0.cy, p0.cw, p0.ch)
+                        } else if key == 10 {
+                            web_find_jump_next(mut os, p0.cw)
+                            draw_web_body(p0, mut os, th)
+                            Hal.present_rect(p0.cx, p0.cy, p0.cw, p0.ch)
+                        } else if key == 8 {
+                            if os.web_find_len > 0 {
+                                os.web_find_len -= 1
+                                draw_web_body(p0, mut os, th)
+                                Hal.present_rect(p0.cx, p0.cy, p0.cw, p0.ch)
+                            }
+                        } else if key >= 32 && key <= 126 {
+                            if os.web_find_len < WEB_FIND_MAX {
+                                Hal.mem_write(WEB_FIND_BUF + os.web_find_len, key)
+                                os.web_find_len += 1
+                                draw_web_body(p0, mut os, th)
+                                Hal.present_rect(p0.cx, p0.cy, p0.cw, p0.ch)
+                            }
+                        }
                     } else {
                         if key == KEY_UP || key == KEY_PGUP {
-                            let step: u32 = if key == KEY_PGUP { 120 } else { 40 }
+                            let step: u32 = if key == KEY_PGUP { 140 } else { 50 }
                             os.web_scroll = if os.web_scroll >= step { os.web_scroll - step } else { 0 }
                             draw_web_body(p0, mut os, th)
                             Hal.present_rect(p0.cx, p0.cy, p0.cw, p0.ch)
-                        } else if key == KEY_DOWN || key == KEY_PGDN {
-                            let step: u32 = if key == KEY_PGDN { 120 } else { 40 }
-                            if os.web_scroll + step <= 2400 { os.web_scroll += step }
+                        } else if key == KEY_DOWN || key == KEY_PGDN || key == 32 {
+                            let step: u32 = if key == KEY_PGDN || key == 32 { 140 } else { 50 }
+                            if os.web_scroll + step <= 8000 { os.web_scroll += step }
                             draw_web_body(p0, mut os, th)
                             Hal.present_rect(p0.cx, p0.cy, p0.cw, p0.ch)
+                        } else if key == 8 {
+                            if os.web_hist_idx > 0 {
+                                web_hist_restore(mut os, os.web_hist_idx - 1)
+                                web_load_current(mut os)
+                                draw_web_body(p0, mut os, th)
+                                Hal.present_rect(p0.cx, p0.cy, p0.cw, p0.ch)
+                            }
                         }
                     }
                 } else if os.ws == 3 && os.focus == 0 {
