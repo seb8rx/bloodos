@@ -686,22 +686,46 @@ fn ed_v2_find_jump_next(mut app: AppV2State, mut os: OsState, p: Pane, start_aft
 }
 
 fn ed_v2_draw_line_num(x: u32, y: u32, num: u32, is_cur: bool, th: Theme) needs { Hal } {
-    if is_cur {
-        Hal.fill_rect(x, y, 36, 17, th.pill_act)
+    let ox: u32 = if num >= 1000 { x } else if num >= 100 { x + 8 } else if num >= 10 { x + 16 } else { x + 24 }
+    let _ = draw_u64_trans(ox, y + 1, num.to_u64(), if is_cur { th.text_main } else { th.text_dim }, 1)
+}
+
+// Text field content from a byte buffer in the UI font; keeps the end visible when it overflows.
+// Returns the x after the last glyph (where the caret goes).
+fn draw_field_text(x: u32, y: u32, w: u32, buf: u32, len: u32, fg: u32) -> u32 needs { Hal } {
+    let start: u32 = len
+    let used: u32 = 0
+    while (start > 0) {
+        let gw: u32 = Hal.ui_char_width(Hal.mem_read(buf + start - 1), 0)
+        if used + gw > w { break }
+        used += gw
+        start -= 1
     }
-    let fg: u32 = if is_cur { th.accent_hi } else { th.text_dim }
-    let ox: u32 = if num >= 1000 { x + 2 } else if num >= 100 { x + 6 } else if num >= 10 { x + 14 } else { x + 22 }
-    let _ = draw_u64_trans(ox, y, num.to_u64(), fg, 1)
+    let cx: u32 = x
+    for i in start..len { cx += Hal.draw_char_ui(cx, y, Hal.mem_read(buf + i), fg, 0) }
+    cx
+}
+
+fn draw_field(rc: Rect, focused: bool, th: Theme) needs { Hal } {
+    Hal.fill_rounded_rect(rc.x, rc.y, rc.w, rc.h, 9, th.bg_void)
+    Hal.blend_rounded_border(rc.x, rc.y, rc.w, rc.h, 9, if focused { th.accent } else { hairline_col(th) }, if focused { 200 } else { hairline_alpha(th) })
+}
+
+fn draw_icon_center(id: u32, r: Rect, color: u32) needs { Hal } {
+    if r.w < 16 || r.h < 16 { return }
+    let ix: u32 = r.x + (r.w - 16) / 2
+    let iy: u32 = r.y + (r.h - 16) / 2
+    Hal.draw_icon(id, ix, iy, color)
 }
 
 fn draw_editor_v2_body(p: Pane, app: AppV2State, os: OsState, th: Theme) needs { Hal } {
     let body_h: u32 = if p.ch > 6 { p.ch - 6 } else { 64 }
-    Hal.fill_rounded_rect(p.cx, p.cy, p.cw, body_h, 10, th.card_bg)
-    Hal.draw_rounded_border(p.cx, p.cy, p.cw, body_h, 10, th.border_dim)
+    Hal.fill_rounded_rect(p.cx, p.cy, p.cw, body_h, 12, th.card_bg)
+    Hal.blend_rounded_border(p.cx, p.cy, p.cw, body_h, 12, hairline_col(th), hairline_alpha(th))
 
     let fid: u32 = os.active_file
     if fid >= FS_MAX_FILES || fs_used(fid) == 0 {
-        draw_text_trans(p.cx + 18, p.cy + 18, "No file selected. Click '+ New' in File Manager.", th.text_dim, 1)
+        let _ = draw_ui_text(p.cx + 18, p.cy + 18, "No file selected. Create one with New in Files.", th.text_dim, 0)
         return
     }
 
@@ -713,47 +737,25 @@ fn draw_editor_v2_body(p: Pane, app: AppV2State, os: OsState, th: Theme) needs {
     let is_bs: bool = ed_ends_with(fid, ".bs")
     let is_html: bool = ed_ends_with(fid, ".html")
 
-    // Top status & toolbar inside editor
-    if p.cw > 8 {
-        Hal.fill_rounded_rect(p.cx + 2, p.cy + 2, p.cw - 4, 26, 8, th.win_title)
-    }
-
-    // Right-aligned toolbar buttons: [Find] [Run] [Save]
-    let right_limit: u32 = if p.cw > 20 { p.cw - 12 } else { 8 }
-    if p.cw > 220 {
-        Hal.fill_rounded_rect(p.cx + p.cw - 58, p.cy + 4, 52, 22, 8, th.card_bg)
-        draw_text_center(p.cx + p.cw - 58, 52, p.cy + 7, "Save", th.ok_col, 1)
-        right_limit = p.cw - 64
-    }
+    // Toolbar: cursor position on the left, [Find] [Run] [Save] on the right
+    Hal.fill_rect(p.cx + 1, p.cy + 30, p.cw - 2, 1, th.border_dim)
+    if p.cw > 220 { draw_button(rect_new(p.cx + p.cw - 58, p.cy + 4, 52, 22), "Save", false, th) }
     if p.cw > 276 {
-        let run_bg: u32 = if is_bs || is_html { th.accent } else { th.card_bg }
-        let run_fg: u32 = if is_bs || is_html { 0xFFFFFF } else { th.text_dim }
-        Hal.fill_rounded_rect(p.cx + p.cw - 108, p.cy + 4, 46, 22, 8, run_bg)
-        draw_text_center(p.cx + p.cw - 108, 46, p.cy + 7, "Run", run_fg, 1)
-        right_limit = p.cw - 114
+        if is_bs || is_html { draw_button(rect_new(p.cx + p.cw - 114, p.cy + 4, 50, 22), "Run", true, th) }
+        else { draw_ui_text_center(p.cx + p.cw - 114, 50, p.cy + 8, "Run", th.text_dim, 0) }
     }
     if p.cw > 336 {
-        Hal.fill_rounded_rect(p.cx + p.cw - 158, p.cy + 4, 46, 22, 8, if app.ed_find_open != 0 { th.pill_act } else { th.card_bg })
-        draw_text_center(p.cx + p.cw - 158, 46, p.cy + 7, "Find", if app.ed_find_open != 0 { th.accent_hi } else { th.text_main }, 1)
-        right_limit = p.cw - 164
+        let fr: Rect = rect_new(p.cx + p.cw - 158, p.cy + 4, 38, 22)
+        draw_item_bg(fr, 7, app.ed_find_open != 0, false, th)
+        draw_icon_center(16, fr, if app.ed_find_open != 0 { th.text_main } else { th.text_dim })
     }
-    if p.cw > 470 {
-        let info_x: u32 = p.cx + p.cw - 310
-        draw_text_trans(info_x, p.cy + 7, "Ln", th.text_dim, 1)
-        let lx: u32 = draw_u64_trans(info_x + 20, p.cy + 7, (cln + 1).to_u64(), th.text_main, 1)
-        Hal.draw_char_trans(lx, p.cy + 7, 58, th.text_dim, 1)
-        let cx2: u32 = draw_u64_trans(lx + 8, p.cy + 7, (ccol + 1).to_u64(), th.text_main, 1)
-        let sx: u32 = draw_u64_trans(cx2 + 8, p.cy + 7, sz.to_u64(), th.ok_col, 1)
-        draw_text_trans(sx, p.cy + 7, "B", th.text_dim, 1)
-        right_limit = p.cw - 318
-    }
-
-    // Filename on left (clamped so it never collides with toolbar)
-    let nlen: u32 = fs_name_len(fid)
-    let avail_nc: u32 = if right_limit > 24 { (right_limit - 16) / 8 } else { 4 }
-    let max_nl: u32 = if nlen > avail_nc { avail_nc } else { nlen }
-    for ci in 0..max_nl {
-        Hal.draw_char_trans(p.cx + 12 + ci * 8, p.cy + 7, fs_name_byte(fid, ci), th.accent_hi, 1)
+    if p.cw > 400 {
+        let ix: u32 = draw_ui_text(p.cx + 14, p.cy + 9, "Line ", th.text_dim, 3)
+        ix = draw_ui_u64(ix, p.cy + 9, (cln + 1).to_u64(), th.text_main, 3)
+        ix = draw_ui_text(ix, p.cy + 9, ", column ", th.text_dim, 3)
+        ix = draw_ui_u64(ix, p.cy + 9, (ccol + 1).to_u64(), th.text_main, 3)
+        ix = draw_ui_u64(ix + 16, p.cy + 9, sz.to_u64(), th.text_dim, 3)
+        let _ = draw_ui_text(ix, p.cy + 9, " bytes", th.text_dim, 3)
     }
 
     // Optional inline Find bar (Ctrl+F)
@@ -762,41 +764,31 @@ fn draw_editor_v2_body(p: Pane, app: AppV2State, os: OsState, th: Theme) needs {
         let fy: u32 = p.cy + 32
         let fbw: u32 = if p.cw > 180 { 240 } else if p.cw > 90 { p.cw - 80 } else { 60 }
         let clamped_fbw: u32 = if p.cw > 140 && fbw > p.cw - 130 { p.cw - 130 } else { fbw }
-        Hal.fill_rounded_rect(p.cx + 8, fy, clamped_fbw, 22, 5, th.bg_void)
-        Hal.draw_rounded_border(p.cx + 8, fy, clamped_fbw, 22, 5, th.accent)
-        draw_text_trans(p.cx + 14, fy + 3, "Find:", th.text_dim, 1)
-        let max_fc: u32 = if clamped_fbw > 64 { (clamped_fbw - 58) / 8 } else { 4 }
-        let show_f: u32 = if app.ed_find_len > max_fc { max_fc } else { app.ed_find_len }
-        for fi in 0..show_f {
-            Hal.draw_char_trans(p.cx + 58 + fi * 8, fy + 3, Hal.mem_read(ED_FIND_BUF + fi), th.text_main, 1)
-        }
-        Hal.fill_rounded_rect(p.cx + 58 + show_f * 8, fy + 3, 2, 15, 1, th.accent_hi)
+        draw_field(rect_new(p.cx + 8, fy, clamped_fbw, 22), true, th)
+        Hal.draw_icon(16, p.cx + 14, fy + 3, th.text_dim)
+        let fcx: u32 = draw_field_text(p.cx + 36, fy + 4, if clamped_fbw > 48 { clamped_fbw - 44 } else { 4 }, ED_FIND_BUF, app.ed_find_len, th.text_main)
+        Hal.fill_rect(fcx + 1, fy + 4, 1, 14, th.accent)
 
         let nx_x: u32 = p.cx + 12 + clamped_fbw
         if nx_x + 84 < p.cx + p.cw {
-            Hal.fill_rounded_rect(nx_x, fy, 46, 22, 8, th.win_title)
-            draw_text_center(nx_x, 46, fy + 3, "Next", th.text_main, 1)
-            Hal.fill_rounded_rect(nx_x + 52, fy, 24, 22, 8, th.win_title)
-            draw_x_glyph(nx_x + 60, fy + 7, 1, th.text_dim)
+            draw_button(rect_new(nx_x, fy, 46, 22), "Next", false, th)
+            draw_icon_center(11, rect_new(nx_x + 52, fy, 24, 22), th.text_dim)
         }
         if nx_x + 150 < p.cx + p.cw && app.ed_find_len > 0 {
-            let hx: u32 = draw_u64_trans(nx_x + 84, fy + 3, app.ed_find_hits.to_u64(), if app.ed_find_hits > 0 { th.ok_col } else { th.warn_col }, 1)
-            draw_text_trans(hx + 4, fy + 3, "hits", th.text_dim, 1)
+            let hx: u32 = draw_ui_u64(nx_x + 84, fy + 4, app.ed_find_hits.to_u64(), if app.ed_find_hits > 0 { th.ok_col } else { th.warn_col }, 1)
+            let _ = draw_ui_text(hx + 5, fy + 4, "hits", th.text_dim, 0)
         }
         text_y = p.cy + 60
     }
-
-    // Gutter background + vertical separator
-    let gutter_top: u32 = if app.ed_find_open != 0 { p.cy + 56 } else { p.cy + 30 }
-    let gutter_h: u32 = if p.cy + body_h > gutter_top + 2 { (p.cy + body_h) - gutter_top - 2 } else { 32 }
-    Hal.fill_rect(p.cx + 2, gutter_top, 38, gutter_h, th.bg_void)
-    Hal.fill_rect(p.cx + 40, gutter_top, 1, gutter_h, th.border_dim)
 
     // Scrollable syntax-highlighted text area with line numbers & Find highlights
     let max_c: u32 = ed_v2_max_cols(p)
     let max_r: u32 = ed_v2_max_rows(p, app)
     let text_x: u32 = p.cx + 46
     let scroll: u32 = os.ed_scroll
+    if cln >= scroll && cln < scroll + max_r {
+        Hal.blend_rect(p.cx + 1, text_y + (cln - scroll) * 18, p.cw - 2, 18, hairline_col(th), 11)
+    }
 
     let line_idx: u32 = 0
     let col: u32 = 0
@@ -816,7 +808,7 @@ fn draw_editor_v2_body(p: Pane, app: AppV2State, os: OsState, th: Theme) needs {
     for i in 0..sz {
         if i == cur && line_idx >= scroll && line_idx < scroll + max_r && col < max_c {
             let vrow: u32 = line_idx - scroll
-            Hal.fill_rounded_rect(text_x + col * 9, text_y + vrow * 18 + 1, 3, 15, 1, th.accent_hi)
+            Hal.fill_rounded_rect(text_x + col * 9, text_y + vrow * 18, 2, 18, 1, th.accent)
             cur_drawn = true
         }
         let ch: u32 = fs_data_read(fid, i)
@@ -859,7 +851,7 @@ fn draw_editor_v2_body(p: Pane, app: AppV2State, os: OsState, th: Theme) needs {
                 if col == 0 {
                     if ch == 35 { line_md = 1 } else if ch == 45 { line_md = 2 }
                 }
-                if line_md == 1 { fg = th.accent_hi } else if line_md == 2 { fg = th.ok_col }
+                if line_md == 1 { fg = th.accent_hi } else if line_md == 2 && col < 1 { fg = th.text_dim }
             } else if is_bs {
                 if col == 0 && ch == 35 { in_cmt = true }
                 if in_cmt { fg = th.text_dim }
@@ -871,10 +863,10 @@ fn draw_editor_v2_body(p: Pane, app: AppV2State, os: OsState, th: Theme) needs {
                 let dx: u32 = text_x + col * 9
                 let dy: u32 = text_y + vrow * 18
                 if find_hl_rem > 0 {
-                    Hal.fill_rect(dx, dy, 9, 16, 0xF59E0B)
-                    Hal.draw_char_trans(dx, dy, ch, 0x09090B, 1)
+                    Hal.fill_rect(dx, dy, 9, 18, 0xF59E0B)
+                    Hal.draw_char_code(dx, dy, ch, 0x09090B)
                 } else {
-                    Hal.draw_char_trans(dx, dy, ch, fg, 1)
+                    Hal.draw_char_code(dx, dy, ch, fg)
                 }
             }
             if find_hl_rem > 0 { find_hl_rem -= 1 }
@@ -884,7 +876,7 @@ fn draw_editor_v2_body(p: Pane, app: AppV2State, os: OsState, th: Theme) needs {
     if !cur_drawn && cur == sz && line_idx >= scroll && line_idx < scroll + max_r {
         let vrow: u32 = line_idx - scroll
         let dcol: u32 = if col >= max_c { if max_c > 0 { max_c - 1 } else { 0 } } else { col }
-        Hal.fill_rounded_rect(text_x + dcol * 9, text_y + vrow * 18 + 1, 3, 15, 1, th.accent_hi)
+        Hal.fill_rounded_rect(text_x + dcol * 9, text_y + vrow * 18, 2, 18, 1, th.accent)
     }
 }
 
@@ -946,14 +938,14 @@ fn ed_v2_handle_click(mx: u32, my: u32, p1: Pane, p_term: Pane, mut app: AppV2St
     // Top toolbar buttons: [Find] [Run] [Save]
     if my >= p1.cy + 4 && my < p1.cy + 26 {
         if p1.cw > 220 && mx >= p1.cx + p1.cw - 58 && mx < p1.cx + p1.cw - 6 {
-            os.disk_msg = if Hal.disk_save(os.theme_id) != 0 { 1 } else { 2 }
+            os.disk_msg = if Hal.disk_save() != 0 { 1 } else { 2 }
             app.pending_toast = os.disk_msg
             return V2_ACT_REDRAW_FM_ED
         }
-        if p1.cw > 276 && mx >= p1.cx + p1.cw - 108 && mx < p1.cx + p1.cw - 62 {
+        if p1.cw > 276 && mx >= p1.cx + p1.cw - 114 && mx < p1.cx + p1.cw - 64 {
             return ed_v2_run_active(mut app, mut os, mut t, p_term, th)
         }
-        if p1.cw > 336 && mx >= p1.cx + p1.cw - 158 && mx < p1.cx + p1.cw - 112 {
+        if p1.cw > 336 && mx >= p1.cx + p1.cw - 158 && mx < p1.cx + p1.cw - 120 {
             app.ed_find_open = if app.ed_find_open == 0 { 1 } else { 0 }
             if app.ed_find_open != 0 && app.ed_find_len > 0 {
                 let _ = ed_v2_find_jump_next(mut app, mut os, p1, false)
@@ -1156,7 +1148,7 @@ fn web_v5_recount_tabs(mut app: AppV2State) needs { Hal } {
 
 fn web_v5_load_news(mut os: OsState) needs { Hal } {
     let plen: u32 = 0
-    web_page_puts(mut plen, "<h1>BloodWeb News Hub</h1><p>Aggregated tech &amp; world news dashboard for BloodOS v2.2. Click any source below to read live.</p><hr><h2>Live Network Status</h2><li>Transport: <b>")
+    web_page_puts(mut plen, "<h1>BloodWeb News Hub</h1><p>Aggregated tech &amp; world news dashboard for BloodOS v2.5.0. Click any source below to read live.</p><hr><h2>Live Network Status</h2><li>Transport: <b>")
     if Hal.net_is_wifi() != 0 {
         web_page_puts(mut plen, "Wi-Fi (TLS/HTTPS enabled)")
     } else if Hal.net_present() != 0 {
@@ -1202,7 +1194,7 @@ fn web_v5_load_news(mut os: OsState) needs { Hal } {
     web_page_puts(mut plen, "<li><a href=\"https://lobste.rs\">Lobsters</a> - Computing-focused links &amp; kernel engineering (HTTPS)</li>")
     web_page_puts(mut plen, "<li><a href=\"http://68k.news\">68k News</a> - Ultra-fast retro world headlines (works on HTTP &amp; Wi-Fi!)</li>")
     web_page_puts(mut plen, "<li><a href=\"https://en.m.wikipedia.org/wiki/Portal:Current_events\">Wikipedia Current Events</a> - Daily encyclopedia world digest (or type <code>w topic</code>)</li>")
-    web_page_puts(mut plen, "<hr><h2>Quick Actions</h2><p><a href=\"blood://home\">Home</a> | <a href=\"blood://bookmarks\">Bookmarks</a> | <a href=\"file://saved.html\">Open saved.html</a> | <a href=\"blood://sys\">System Report</a></p><p>Tip: Press <code>Ctrl+T</code> for a new tab, click <b>[Rd]</b> for Reader Mode, or press <code>Ctrl+S</code> to save any page to <code>saved.html</code>!</p>")
+    web_page_puts(mut plen, "<hr><h2>Quick Actions</h2><p><a href=\"blood://home\">Home</a> | <a href=\"blood://bookmarks\">Bookmarks</a> | <a href=\"file://saved.html\">Open saved.html</a> | <a href=\"blood://sys\">System Report</a></p><p>Tip: Press <code>Ctrl+T</code> for a new tab, click the page icon for Reader Mode, or press <code>Ctrl+S</code> to save any page to <code>saved.html</code>!</p>")
     os.web_page_len = plen
     os.web_scroll = 0
 }
@@ -1318,7 +1310,7 @@ fn web_v5_save_page(mut app: AppV2State, os: OsState) -> u32 needs { Hal } {
         fs_data_write(fid, i, Hal.mem_read(WEB_PAGE_BUF + i))
     }
     fs_set_size(fid, sz)
-    if Hal.disk_save(os.theme_id) != 0 {
+    if Hal.disk_save() != 0 {
         app.pending_toast = V2_TOAST_PAGE_SAVED
         1
     } else {
@@ -1407,79 +1399,53 @@ fn web_bm_url(bi: u32, is_wifi: bool) -> str {
     else { "blood://sys" }
 }
 
-// Filled ring of diameter d (2px stroke), drawn with fills so it never looks dotted
+// Crisp AA ring centered at (cx, cy) with outer radius r and 2px stroke
 fn draw_ring_fill(x: u32, y: u32, d: u32, c: u32, bg: u32) needs { Hal } {
     if d < 8 { return }
-    Hal.fill_rounded_rect(x, y, d, d, d / 2 - 1, c)
-    Hal.fill_rounded_rect(x + 2, y + 2, d - 4, d - 4, (d - 4) / 2 - 1, bg)
+    let r: u32 = d / 2
+    let cx: u32 = x + r
+    let cy: u32 = y + r
+    Hal.fill_circle(cx, cy, r, c)
+    if r > 2 { Hal.fill_circle(cx, cy, r - 2, bg) }
 }
 
-// Icon-only toolbar glyphs, centred inside the button rect r
+// Crisp SVG + AA vector toolbar glyphs, centred inside the button rect r
 fn web_tb_glyph(k: u32, r: Rect, c: u32, bg: u32) needs { Hal } {
     let cx: u32 = r.x + r.w / 2
     let cy: u32 = r.y + r.h / 2
-    if cx < 8 || cy < 8 { return }
+    if cx < 9 || cy < 9 { return }
     if k == 0 {
-        Hal.fill_rect(cx + 1, cy - 5, 2, 2, c); Hal.fill_rect(cx - 1, cy - 3, 2, 2, c)
-        Hal.fill_rect(cx - 3, cy - 1, 2, 2, c); Hal.fill_rect(cx - 1, cy + 1, 2, 2, c)
-        Hal.fill_rect(cx + 1, cy + 3, 2, 2, c)
+        draw_icon_center(20, r, c) // Back (chevron-left)
     } else if k == 1 {
-        Hal.fill_rect(cx - 3, cy - 5, 2, 2, c); Hal.fill_rect(cx - 1, cy - 3, 2, 2, c)
-        Hal.fill_rect(cx + 1, cy - 1, 2, 2, c); Hal.fill_rect(cx - 1, cy + 1, 2, 2, c)
-        Hal.fill_rect(cx - 3, cy + 3, 2, 2, c)
+        draw_icon_center(21, r, c) // Forward (chevron-right)
     } else if k == 2 {
-        draw_ring_fill(cx - 6, cy - 6, 12, c, bg)
-        Hal.fill_rect(cx, cy - 7, 7, 6, bg)
-        Hal.fill_rect(cx, cy - 8, 1, 5, c)
-        Hal.fill_rect(cx + 1, cy - 7, 1, 3, c)
-        Hal.fill_rect(cx + 2, cy - 6, 1, 1, c)
+        draw_icon_center(17, r, c) // Reload (refresh)
     } else if k == 3 {
-        let ox: u32 = cx - 8
-        let oy: u32 = cy - 7
-        Hal.fill_rect(ox + 7, oy, 2, 2, c)
-        Hal.fill_rect(ox + 5, oy + 2, 6, 2, c)
-        Hal.fill_rect(ox + 3, oy + 4, 10, 2, c)
-        Hal.fill_rect(ox + 1, oy + 6, 14, 2, c)
-        Hal.fill_rect(ox + 3, oy + 8, 10, 6, c)
-        Hal.fill_rect(ox + 7, oy + 10, 2, 4, bg)
+        draw_icon_center(18, r, c) // Home (house)
     } else if k == 5 {
-        draw_text_trans(cx - 8, cy - 8, "Go", c, 1)
+        draw_ui_text_center(r.x, r.w, r.y + 7, "Go", c, 1)
     } else if k == 6 {
-        let ox: u32 = cx - 8
-        let oy: u32 = cy - 6
-        Hal.draw_rect(ox, oy, 7, 12, c)
-        Hal.draw_rect(ox + 9, oy, 7, 12, c)
-        Hal.fill_rect(ox + 2, oy + 3, 3, 1, c); Hal.fill_rect(ox + 2, oy + 6, 3, 1, c)
-        Hal.fill_rect(ox + 11, oy + 3, 3, 1, c); Hal.fill_rect(ox + 11, oy + 6, 3, 1, c)
+        draw_icon_center(40, r, c) // Reader
     } else if k == 7 {
-        let ox: u32 = cx - 8
-        let oy: u32 = cy - 7
-        Hal.fill_rect(ox + 7, oy, 2, 8, c)
-        Hal.fill_rect(ox + 4, oy + 5, 2, 2, c); Hal.fill_rect(ox + 10, oy + 5, 2, 2, c)
-        Hal.fill_rect(ox + 6, oy + 7, 4, 2, c)
-        Hal.fill_rect(ox + 1, oy + 10, 2, 4, c); Hal.fill_rect(ox + 13, oy + 10, 2, 4, c)
-        Hal.fill_rect(ox + 1, oy + 12, 14, 2, c)
+        // Save / Download tray icon
+        Hal.draw_line(cx, cy - 6, cx, cy + 2, c, 255)
+        Hal.draw_line(cx - 3, cy - 1, cx, cy + 2, c, 255)
+        Hal.draw_line(cx + 3, cy - 1, cx, cy + 2, c, 255)
+        Hal.draw_line(cx - 6, cy + 3, cx - 6, cy + 6, c, 255)
+        Hal.draw_line(cx + 6, cy + 3, cx + 6, cy + 6, c, 255)
+        Hal.draw_line(cx - 6, cy + 6, cx + 6, cy + 6, c, 255)
     } else if k == 8 {
-        let ox: u32 = cx - 5
-        let oy: u32 = cy - 7
-        Hal.fill_rect(ox, oy, 10, 14, c)
-        Hal.fill_rect(ox + 3, oy + 11, 4, 3, bg)
-        Hal.fill_rect(ox + 4, oy + 10, 2, 1, bg)
+        draw_icon_center(19, r, c) // Bookmark
     } else if k == 9 {
-        let ox: u32 = cx - 7
-        let oy: u32 = cy - 7
-        draw_ring_fill(ox, oy, 10, c, bg)
-        Hal.fill_rect(ox + 8, oy + 8, 2, 2, c)
-        Hal.fill_rect(ox + 10, oy + 10, 2, 2, c)
-        Hal.fill_rect(ox + 12, oy + 12, 2, 2, c)
+        draw_icon_center(16, r, c) // Find (magnifier)
     } else if k == 10 {
-        Hal.fill_rect(cx - 1, cy - 4, 2, 2, c)
-        Hal.fill_rect(cx - 3, cy - 2, 2, 2, c); Hal.fill_rect(cx + 1, cy - 2, 2, 2, c)
-        Hal.fill_rect(cx - 5, cy, 2, 2, c); Hal.fill_rect(cx + 3, cy, 2, 2, c)
+        // Scroll up chevron (^)
+        Hal.draw_line(cx - 4, cy + 2, cx, cy - 3, c, 255)
+        Hal.draw_line(cx, cy - 3, cx + 4, cy + 2, c, 255)
     } else if k == 11 {
-        Hal.fill_rect(cx - 5, cy - 3, 2, 2, c); Hal.fill_rect(cx + 3, cy - 3, 2, 2, c)
-        Hal.fill_rect(cx - 3, cy - 1, 2, 2, c); Hal.fill_rect(cx + 1, cy - 1, 2, 2, c)
-        Hal.fill_rect(cx - 1, cy + 1, 2, 2, c)
+        // Scroll down chevron (v)
+        Hal.draw_line(cx - 4, cy - 2, cx, cy + 3, c, 255)
+        Hal.draw_line(cx, cy + 3, cx + 4, cy - 2, c, 255)
     }
 }
 
@@ -1494,13 +1460,9 @@ fn draw_web_v5_body(p: Pane, mut app: AppV2State, mut os: OsState, th: Theme) ne
     for s in 0..WEB_TABS_MAX {
         if web_v5_tab_used(s) != 0 && tab_x + tab_w <= p.cx + p.cw {
             let is_cur: bool = (s == app.web_tab_cur)
-            Hal.fill_rounded_rect(tab_x, tab_y, tab_w, 24, 8, if is_cur { th.accent } else { th.card_bg })
-            if !is_cur { Hal.draw_rounded_border(tab_x, tab_y, tab_w, 24, 8, th.border_dim) }
-            let fg: u32 = if is_cur { 0xFFFFFF } else { th.text_dim }
-            draw_text_trans(tab_x + 8, tab_y + 4, "T", fg, 1)
-            let _ = draw_u64_trans(tab_x + 16, tab_y + 4, (s + 1).to_u64(), fg, 1)
-            Hal.draw_char_trans(tab_x + 24, tab_y + 4, 58, fg, 1) // ':'
-            // Show short URL label inside tab
+            if is_cur { Hal.fill_rounded_rect(tab_x, tab_y, tab_w, 24, 8, th.pill_act) }
+            Hal.draw_icon(8, tab_x + 7, tab_y + 4, if is_cur { th.accent } else { th.text_dim })
+            let tx_u: u32 = tab_x + 29
             let base: u32 = web_v5_tab_base(s)
             let ulen: u32 = if is_cur { os.web_url_len } else { Hal.mem_read(base + 0) }
             let clen: u32 = if ulen > WEB_URL_MAX { WEB_URL_MAX } else { ulen }
@@ -1519,27 +1481,27 @@ fn draw_web_v5_body(p: Pane, mut app: AppV2State, mut os: OsState, th: Theme) ne
                 }
             }
             let rem_u: u32 = if clen > skip { clen - skip } else { 0 }
-            let show_c: u32 = if rem_u > 12 { 12 } else { rem_u }
-            for ci in 0..show_c {
+            let label_col: u32 = if is_cur { th.text_main } else { th.text_dim }
+            let label_max_x: u32 = tab_x + tab_w - 22
+            for ci in 0..rem_u {
                 let ch: u32 = if is_cur { Hal.mem_read(WEB_URL_BUF + skip + ci) } else { Hal.mem_read(base + 4 + skip + ci) }
-                Hal.draw_char_trans(tab_x + 36 + ci * 8, tab_y + 4, ch, if is_cur { 0xFFFFFF } else { th.text_main }, 1)
+                let cw_ch: u32 = Hal.ui_char_width(ch, 0)
+                if tx_u + cw_ch >= label_max_x { break }
+                tx_u += Hal.draw_char_ui(tx_u, tab_y + 5, ch, label_col, 0)
             }
-            // Close 'x' button at right end of tab pill
-            draw_text_trans(tab_x + tab_w - 16, tab_y + 4, "x", if is_cur { 0xFFFFFF } else { th.text_dim }, 1)
+            Hal.draw_icon(11, tab_x + tab_w - 20, tab_y + 4, th.text_dim)
             tab_x += tab_w + 6
         }
     }
     if app.web_tab_count < WEB_TABS_MAX && tab_x + 28 <= p.cx + p.cw {
-        Hal.fill_rounded_rect(tab_x, tab_y, 28, 24, 8, th.card_bg)
-        Hal.draw_rounded_border(tab_x, tab_y, 28, 24, 8, th.border_dim)
-        draw_text_trans(tab_x + 10, tab_y + 4, "+", th.accent_hi, 1)
+        Hal.draw_icon(22, tab_x + 6, tab_y + 4, th.text_dim)
     }
     let fbr: Rect = web_full_btn_rect(p)
     if fbr.w > 0 {
         let live_on: bool = (os.web_embed_on != 0 && Hal.web_embed_active() != 0)
-        Hal.fill_rounded_rect(fbr.x, fbr.y, fbr.w, fbr.h, 8, if live_on { th.ok_col } else { th.card_bg })
-        if !live_on { Hal.draw_rounded_border(fbr.x, fbr.y, fbr.w, fbr.h, 8, th.ok_col) }
-        draw_text_center(fbr.x, fbr.w, fbr.y + 4, if live_on { "Live: ON" } else { "Live Web" }, if live_on { 0x09090B } else { th.ok_col }, 1)
+        Hal.fill_rounded_rect(fbr.x, fbr.y, fbr.w, fbr.h, 8, th.pill_act)
+        if live_on { Hal.fill_circle(fbr.x + 13, fbr.y + 12, 3, th.ok_col) }
+        draw_ui_text_center(if live_on { fbr.x + 8 } else { fbr.x }, fbr.w, fbr.y + 5, if live_on { "Live on" } else { "Live Web" }, th.text_main, 0)
     }
 
     // Row 1: Browser Toolbar: [<] [>] [reload] [home] [URL] [Go] [reader] [save] [bookmark] [find] [^] [v]
@@ -1549,37 +1511,18 @@ fn draw_web_v5_body(p: Pane, mut app: AppV2State, mut os: OsState, th: Theme) ne
         let kk: u32 = k.to_u32()
         let r: Rect = web_tb_rect(p, kk)
         if kk == 4 {
-            Hal.fill_rounded_rect(r.x, r.y, r.w, r.h, 10, th.bg_void)
-            Hal.draw_rounded_border(r.x, r.y, r.w, r.h, 10, if os.web_url_focus != 0 { th.accent } else { th.border_dim })
-            let max_uc: u32 = if r.w > 28 { (r.w - 24) / 8 } else { 1 }
-            let show_u: u32 = if os.web_url_len > max_uc { max_uc } else { os.web_url_len }
-            for ui in 0..show_u {
-                Hal.draw_char_trans(r.x + 12 + ui * 8, ty + 6, Hal.mem_read(WEB_URL_BUF + ui), th.text_main, 1)
-            }
-            if os.web_url_focus != 0 {
-                Hal.fill_rounded_rect(r.x + 12 + show_u * 8, ty + 6, 3, 15, 1, th.accent_hi)
-            }
+            draw_field(r, os.web_url_focus != 0, th)
+            let ue: u32 = draw_field_text(r.x + 12, r.y + 7, if r.w > 28 { r.w - 26 } else { 4 }, WEB_URL_BUF, os.web_url_len, th.text_main)
+            if os.web_url_focus != 0 { Hal.fill_rect(ue + 1, r.y + 6, 1, 16, th.accent) }
         } else {
-            let on: bool = (kk == 6 && app.web_reader_mode != 0)
-            let fnd: bool = (kk == 9 && os.web_find_open != 0)
-            let bg: u32 = if kk == 5 || on { th.accent } else if fnd { th.pill_act } else { th.card_bg }
-            Hal.fill_rounded_rect(r.x, r.y, r.w, r.h, 8, bg)
-            let can_back: bool = os.web_hist_idx > 0
-            let can_fwd: bool = os.web_hist_idx + 1 < os.web_hist_len
-            let fg: u32 = if kk == 5 || on { 0xFFFFFF }
-                else if fnd { th.accent_hi }
-                else if kk == 0 { if can_back { th.text_main } else { th.text_dim } }
-                else if kk == 1 { if can_fwd { th.text_main } else { th.text_dim } }
-                else if kk == 3 { th.accent_hi }
-                else if kk == 6 { th.info_col }
-                else if kk == 7 { th.ok_col }
-                else if kk == 8 { th.warn_col }
-                else { th.text_main }
-            web_tb_glyph(kk, r, fg, bg)
+            let is_act: bool = (kk == 6 && app.web_reader_mode != 0) || (kk == 9 && os.web_find_open != 0)
+            if is_act || kk == 5 { Hal.fill_rounded_rect(r.x, r.y, r.w, r.h, 8, th.pill_act) }
+            let off: bool = (kk == 0 && os.web_hist_idx == 0) || (kk == 1 && os.web_hist_idx + 1 >= os.web_hist_len)
+            web_tb_glyph(kk, r, if off { th.border_dim } else if is_act || kk == 5 { th.text_main } else { th.text_dim }, th.win_bg)
         }
     }
 
-    // Row 2: Quick Bookmarks (chips; the current page is highlighted)
+    // Row 2: Quick Bookmarks (the current page is highlighted)
     let by: u32 = ty + 34
     let is_wifi: bool = Hal.net_is_wifi() != 0
     let bm_cnt: u32 = if is_wifi { 9 } else { 7 }
@@ -1588,8 +1531,7 @@ fn draw_web_v5_body(p: Pane, mut app: AppV2State, mut os: OsState, th: Theme) ne
         if r.w > 0 {
             let cur: bool = web_url_eq(os, web_bm_url(bi, is_wifi))
             if cur { Hal.fill_rounded_rect(r.x, r.y, r.w, r.h, 8, th.pill_act) }
-            else { Hal.blend_rounded_rect(r.x, r.y, r.w, r.h, 8, th.card_bg, 120) }
-            draw_text_center(r.x, r.w, r.y + 3, web_bm_label(bi, is_wifi), if cur { th.accent_hi } else { th.text_dim }, 1)
+            draw_ui_text_center(r.x, r.w, r.y + 4, web_bm_label(bi, is_wifi), if cur { th.text_main } else { th.text_dim }, 0)
         }
     }
 
@@ -1597,23 +1539,12 @@ fn draw_web_v5_body(p: Pane, mut app: AppV2State, mut os: OsState, th: Theme) ne
     let vy: u32 = by + 28
     if os.web_find_open != 0 {
         let fy: u32 = by + 26
-        Hal.fill_rounded_rect(p.cx, fy, 280, 24, 8, th.bg_void)
-        Hal.draw_rounded_border(p.cx, fy, 280, 24, 8, th.accent)
-        draw_text_trans(p.cx + 10, fy + 4, "Find", th.text_dim, 1)
-        for fi in 0..os.web_find_len {
-            if fi < 27 {
-                Hal.draw_char_trans(p.cx + 52 + fi * 8, fy + 4, Hal.mem_read(WEB_FIND_BUF + fi), th.text_main, 1)
-            }
-        }
-        let cur_fi: u32 = if os.web_find_len < 27 { os.web_find_len } else { 27 }
-        Hal.fill_rounded_rect(p.cx + 52 + cur_fi * 8, fy + 4, 2, 15, 1, th.accent_hi)
-
-        let nb: Rect = web_find_btn_rect(p, 0)
-        Hal.fill_rounded_rect(nb.x, nb.y, nb.w, nb.h, 8, th.card_bg)
-        draw_text_center(nb.x, nb.w, nb.y + 4, "Next", th.text_main, 1)
-        let xb: Rect = web_find_btn_rect(p, 1)
-        Hal.fill_rounded_rect(xb.x, xb.y, xb.w, xb.h, 8, th.card_bg)
-        draw_x_glyph(xb.x + 10, xb.y + 8, 1, th.text_dim)
+        draw_field(rect_new(p.cx, fy, 280, 24), true, th)
+        Hal.draw_icon(16, p.cx + 10, fy + 4, th.text_dim)
+        let fcx: u32 = draw_field_text(p.cx + 34, fy + 5, 236, WEB_FIND_BUF, os.web_find_len, th.text_main)
+        Hal.fill_rect(fcx + 1, fy + 5, 1, 14, th.accent)
+        draw_button(web_find_btn_rect(p, 0), "Next", false, th)
+        draw_icon_center(11, web_find_btn_rect(p, 1), th.text_dim)
         vy = by + 54
     }
     // Row 3: HTML Viewport (Normal or Reader Mode with generous margins)
@@ -1622,8 +1553,8 @@ fn draw_web_v5_body(p: Pane, mut app: AppV2State, mut os: OsState, th: Theme) ne
     let top_used: u32 = if vy >= p.cy { vy - p.cy } else { 0 }
     let vh: u32 = if p.ch > top_used + 40 { p.ch - top_used } else { 120 }
     let is_rd: bool = (app.web_reader_mode != 0)
-    Hal.fill_rounded_rect(vx, vy, vw, vh, 10, if is_rd { th.bg_void } else { th.card_bg })
-    Hal.draw_rounded_border(vx, vy, vw, vh, 10, th.border_dim)
+    Hal.fill_rounded_rect(vx, vy, vw, vh, 12, th.card_bg)
+    Hal.blend_rounded_border(vx, vy, vw, vh, 12, hairline_col(th), hairline_alpha(th))
 
     if os.web_embed_on != 0 && Hal.web_embed_active() != 0 {
         let vr: Rect = web_viewport_rect(p, os)
@@ -1633,254 +1564,272 @@ fn draw_web_v5_body(p: Pane, mut app: AppV2State, mut os: OsState, th: Theme) ne
         return
     }
 
-    let rd_margin: u32 = if is_rd {
-        if vw > 720 { (vw - 640) / 2 } else if vw > 200 { 44 } else { 18 }
-    } else { 18 }
-
-    if is_rd && vw > rd_margin * 2 + 40 && vh > 12 {
-        let col_x: u32 = vx + rd_margin - 16
-        let col_w: u32 = vw - (rd_margin - 16) * 2
-        Hal.fill_rounded_rect(col_x, vy + 6, col_w, vh - 12, 8, th.card_bg)
-        Hal.draw_rounded_border(col_x, vy + 6, col_w, vh - 12, 8, th.border_dim)
-        if col_w > 120 {
-            draw_text_trans(col_x + col_w - 64, vy + 12, "READER", th.accent_hi, 1)
-        }
-    }
-
-    let line_step: u32 = if is_rd { 24 } else { 20 }
-    let h1_step: u32 = if is_rd { 38 } else { 34 }
-
     os.web_link_cnt = 0
     os.web_find_hits = 0
-    let plen: u32 = os.web_page_len
-    let base_x: u32 = vx + rd_margin
-    let cx: u32 = base_x
-    let v_y: u32 = if is_rd { 22 } else { 14 }
-    let scroll_y: u32 = os.web_scroll
-    let right_pad: u32 = rd_margin + 12
-    let max_x: u32 = if vw > right_pad + 60 { vx + vw - right_pad } else if vw > 20 { vx + vw - 12 } else { vx + 16 }
-    let vis_h: u32 = if vh > 24 { vh - 22 } else { 60 }
+    let total_h: u32 = web_flow(mut os, 1, vx, vy, vw, vh, is_rd, th)
+    let max_s: u32 = if total_h > vh { total_h - vh } else { 0 }
+    if os.web_scroll > max_s { os.web_scroll = max_s }
+    let _ = web_flow(mut os, 0, vx, vy, vw, vh, is_rd, th)
 
-    let mode_h1: u32 = 0
-    let mode_h2: u32 = 0
-    let mode_b: u32  = 0
-    let mode_code: u32 = 0
-    let mode_quote: u32 = 0
-    let mode_skip: u32 = 0
-    let in_link: u32 = 0
-    let link_href_s: u32 = 0
-    let link_href_l: u32 = 0
+    if os.web_find_open != 0 && os.web_find_len > 0 {
+        let fy: u32 = by + 26
+        let fx: u32 = draw_ui_u64(p.cx + 384, fy + 5, os.web_find_hits.to_u64(), if os.web_find_hits > 0 { th.text_main } else { th.warn_col }, 1)
+        let _ = draw_ui_text(fx + 5, fy + 5, "on screen, Enter for next", th.text_dim, 0)
+    }
+
+    // Overlay scrollbar, sized to the page; hidden when everything fits
+    if max_s > 0 && vh > 60 {
+        let track: u32 = vh - 16
+        let th_raw: u32 = (track * vh) / total_h
+        let thumb: u32 = if th_raw < 32 { 32 } else { th_raw }
+        Hal.blend_rounded_rect(vx + vw - 9, vy + 8 + ((track - thumb) * os.web_scroll) / max_s, 5, thumb, 2, th.text_dim, 130)
+    }
+}
+
+// Page text flow in the proportional UI font. Every caller shares one layout:
+//   mode 0 draws the visible part, records links and counts find hits
+//   mode 1 returns the full page height
+//   mode 2 returns the y of the next find match below the scroll position (wraps to the first),
+//          or 0xFFFFFFFF when there is none
+fn web_flow(mut os: OsState, mode: u32, vx: u32, vy: u32, vw: u32, vh: u32, is_rd: bool, th: Theme) -> u32 needs { Hal } {
+    let draw: bool = (mode == 0)
+    let plen: u32 = os.web_page_len
+    let want_w: u32 = if is_rd { 620 } else { 860 }
+    let col_w: u32 = if vw > want_w + 56 { want_w } else if vw > 76 { vw - 56 } else { 20 }
+    let base_x: u32 = vx + (vw - col_w) / 2
+    let max_x: u32 = base_x + col_w
+    let step: u32 = if is_rd { 26 } else { 22 }
+    let scroll_y: u32 = os.web_scroll
+
+    let cx: u32 = base_x * 64      // pen in 1/64 px
+    let v_y: u32 = if is_rd { 32 } else { 24 }
+    let gap_done: u32 = 99         // margin already inserted since the last content
+    let line_h: u32 = step
+    let mode_h1: bool = false
+    let mode_h2: bool = false
+    let mode_b: bool = false
+    let mode_code: bool = false
+    let mode_pre: bool = true
+    let mode_quote: bool = false
+    let mode_skip: bool = false
+    let in_li: bool = false
+    let in_link: bool = false
+    let href_s: u32 = 0
+    let href_l: u32 = 0
     let link_x0: u32 = 0
-    let link_vy0: u32 = 0
-    let find_hl_rem: u32 = 0
+    let hl_rem: u32 = 0
+    let first_y: u32 = 0xFFFFFFFF
+    let next_y: u32 = 0xFFFFFFFF
+    let space: bool = false        // a collapsed space is pending before the next word
+    let word: bool = false         // inside a word already checked for wrapping
+
+    // No markup near the start: show as preformatted text
+    let probe: u32 = 0
+    while (probe < plen && probe < 64) {
+        if Hal.mem_read(WEB_PAGE_BUF + probe) == 60 { mode_pre = false }
+        probe += 1
+    }
 
     let i: u32 = 0
-    while (i < plen && v_y < scroll_y + vis_h) {
+    while (i < plen) {
+        if draw && v_y >= scroll_y + vh { break }
+        let left_m: u32 = base_x + (if mode_quote { 18 } else { 0 }) + (if in_li { 18 } else { 0 })
         let ch: u32 = Hal.mem_read(WEB_PAGE_BUF + i)
-        let left_m: u32 = if mode_quote != 0 { base_x + 18 } else { base_x }
+        let brk: bool = false      // end the current line (if it has content)
+        let gap: u32 = 0           // block margin wanted after the break
+        let hard: bool = false     // always advance, even on an empty line
+        let end_link: bool = false
+        let on_scr: bool = draw && v_y >= scroll_y && (v_y - scroll_y) + 24 <= vh
+        let sy: u32 = if v_y >= scroll_y { vy + (v_y - scroll_y) } else { vy }
+
         if ch == 60 {
-            find_hl_rem = 0
-            let close: u32 = i + 1
+            let t: u32 = i + 1
+            let close: u32 = t
             while (close < plen && Hal.mem_read(WEB_PAGE_BUF + close) != 62) { close += 1 }
-            if web_tag_match(i + 1, close, "h1") {
-                if cx > left_m { cx = left_m; v_y += line_step + 2 }
-                mode_h1 = 1
-            } else if web_tag_match(i + 1, close, "/h1") {
-                mode_h1 = 0; cx = left_m; v_y += h1_step + 2
-            } else if web_tag_match(i + 1, close, "h2") || web_tag_match(i + 1, close, "h3") {
-                if cx > left_m { cx = left_m; v_y += line_step + 2 }
-                mode_h2 = 1
-            } else if web_tag_match(i + 1, close, "/h2") || web_tag_match(i + 1, close, "/h3") {
-                mode_h2 = 0; cx = left_m; v_y += line_step + 4
-            } else if web_tag_match(i + 1, close, "blockquote") {
-                if cx > left_m { v_y += line_step }
-                mode_quote = 1; cx = base_x + 18
-            } else if web_tag_match(i + 1, close, "/blockquote") {
-                mode_quote = 0; cx = base_x; v_y += line_step + 2
-            } else if web_tag_match(i + 1, close, "p") || web_tag_match(i + 1, close, "ul") || web_tag_match(i + 1, close, "table") {
-                if cx > left_m { cx = left_m; v_y += line_step }
-            } else if web_tag_match(i + 1, close, "/p") || web_tag_match(i + 1, close, "br") || web_tag_match(i + 1, close, "/ul") || web_tag_match(i + 1, close, "/table") || web_tag_match(i + 1, close, "/tr") {
-                cx = left_m; v_y += line_step + 2
-            } else if web_tag_match(i + 1, close, "tr") {
-                if cx > left_m { cx = left_m; v_y += line_step }
-            } else if web_tag_match(i + 1, close, "td") || web_tag_match(i + 1, close, "th") {
-                if cx > left_m && cx + 24 < max_x { cx += 16 }
-                if web_tag_match(i + 1, close, "th") { mode_b = 1 }
-            } else if web_tag_match(i + 1, close, "/th") {
-                mode_b = 0
-            } else if web_tag_match(i + 1, close, "hr") {
-                if cx > left_m { cx = left_m; v_y += line_step + 2 }
-                if max_x > base_x + 16 && v_y >= scroll_y && (v_y - scroll_y) + 6 < vh {
-                    Hal.fill_rect(base_x, vy + (v_y - scroll_y) + 4, max_x - base_x, 1, th.border_dim)
-                }
-                v_y += 14
-            } else if web_tag_match(i + 1, close, "li") {
-                if cx > left_m { cx = left_m; v_y += line_step }
-                if v_y >= scroll_y && (v_y - scroll_y) + 12 < vh {
-                    Hal.fill_rounded_rect(left_m + 4, vy + (v_y - scroll_y) + 6, 5, 5, 2, th.accent)
-                }
-                cx = left_m + 16
-            } else if web_tag_match(i + 1, close, "/li") {
-                cx = left_m; v_y += line_step
-            } else if web_tag_match(i + 1, close, "b") || web_tag_match(i + 1, close, "strong") {
-                mode_b = 1
-            } else if web_tag_match(i + 1, close, "/b") || web_tag_match(i + 1, close, "/strong") {
-                mode_b = 0
-            } else if web_tag_match(i + 1, close, "style") || web_tag_match(i + 1, close, "script") || web_tag_match(i + 1, close, "title") {
-                mode_skip = 1
-            } else if web_tag_match(i + 1, close, "/style") || web_tag_match(i + 1, close, "/script") || web_tag_match(i + 1, close, "/title") {
-                mode_skip = 0
-            } else if web_tag_match(i + 1, close, "code") || web_tag_match(i + 1, close, "pre") {
-                mode_code = 1
-            } else if web_tag_match(i + 1, close, "/code") || web_tag_match(i + 1, close, "/pre") {
-                mode_code = 0
-            } else if web_tag_match(i + 1, close, "a") {
-                let k: u32 = i + 2
+            i = if close < plen { close + 1 } else { plen }
+            hl_rem = 0
+            word = false
+            if mode_skip {
+                if web_tag_match(t, close, "/style") || web_tag_match(t, close, "/script") || web_tag_match(t, close, "/title") { mode_skip = false }
+                continue
+            }
+            if web_tag_match(t, close, "b") || web_tag_match(t, close, "strong") { mode_b = true }
+            else if web_tag_match(t, close, "/b") || web_tag_match(t, close, "/strong") { mode_b = false }
+            else if web_tag_match(t, close, "code") { mode_code = true }
+            else if web_tag_match(t, close, "/code") { mode_code = false }
+            else if web_tag_match(t, close, "a") {
+                let k: u32 = t + 1
                 while (k + 6 < close) {
                     if web_prefix_match(k, close, "href=") {
                         let q: u32 = Hal.mem_read(WEB_PAGE_BUF + k + 5)
                         if q == 34 || q == 39 {
-                            let q1: u32 = k + 6
-                            let q2: u32 = q1
+                            let q2: u32 = k + 6
                             while (q2 < close && Hal.mem_read(WEB_PAGE_BUF + q2) != q) { q2 += 1 }
-                            link_href_s = q1
-                            link_href_l = q2 - q1
-                            in_link = 1
-                            link_x0 = cx
-                            link_vy0 = v_y
+                            href_s = k + 6
+                            href_l = q2 - href_s
+                            in_link = true
+                            // Give the pending space to the text before the link
+                            if space && cx > left_m * 64 { cx += Hal.ui_char_adv64(32, 0) }
+                            space = false
+                            link_x0 = (cx + 32) / 64
                         }
                         break
                     }
                     k += 1
                 }
-            } else if web_tag_match(i + 1, close, "/a") {
-                if in_link != 0 {
-                    if cx > link_x0 && link_vy0 >= scroll_y && (link_vy0 - scroll_y) + 18 < vh {
-                        let sy_l: u32 = vy + (link_vy0 - scroll_y)
-                        let lw: u32 = cx - link_x0
-                        Hal.fill_rect(link_x0, sy_l + 16, lw, 1, th.info_col)
-                        web_record_link(mut os, link_x0, sy_l, lw, 18, link_href_s, link_href_l)
-                    }
-                    in_link = 0
+            }
+            else if web_tag_match(t, close, "/a") { end_link = true }
+            else if web_tag_match(t, close, "style") || web_tag_match(t, close, "script") || web_tag_match(t, close, "title") { mode_skip = true }
+            else if web_tag_match(t, close, "h1") { brk = true; gap = 16; mode_h1 = true }
+            else if web_tag_match(t, close, "/h1") { brk = true; gap = 8; mode_h1 = false }
+            else if web_tag_match(t, close, "h2") || web_tag_match(t, close, "h3") { brk = true; gap = 20; mode_h2 = true }
+            else if web_tag_match(t, close, "/h2") || web_tag_match(t, close, "/h3") { brk = true; gap = 6; mode_h2 = false }
+            else if web_tag_match(t, close, "li") { brk = true; gap = 2 }
+            else if web_tag_match(t, close, "/li") { brk = true; gap = 2 }
+            else if web_tag_match(t, close, "br") { brk = true; hard = true }
+            else if web_tag_match(t, close, "p") || web_tag_match(t, close, "/p") || web_tag_match(t, close, "ul") || web_tag_match(t, close, "/ul") || web_tag_match(t, close, "ol") || web_tag_match(t, close, "/ol") || web_tag_match(t, close, "table") || web_tag_match(t, close, "/table") || web_tag_match(t, close, "hr") { brk = true; gap = 10 }
+            else if web_tag_match(t, close, "blockquote") || web_tag_match(t, close, "/blockquote") || web_tag_match(t, close, "pre") || web_tag_match(t, close, "/pre") { brk = true; gap = 10 }
+            else if web_tag_match(t, close, "div") || web_tag_match(t, close, "/div") || web_tag_match(t, close, "tr") || web_tag_match(t, close, "/tr") || web_tag_match(t, close, "header") || web_tag_match(t, close, "footer") || web_tag_match(t, close, "section") || web_tag_match(t, close, "article") { brk = true }
+            else if web_tag_match(t, close, "td") || web_tag_match(t, close, "th") {
+                if cx > left_m * 64 { cx += 14 * 64 }
+                space = false
+                if web_tag_match(t, close, "th") { mode_b = true }
+            }
+            else if web_tag_match(t, close, "/th") { mode_b = false }
+
+            if in_link && (end_link || brk) {
+                let x1: u32 = (cx + 32) / 64
+                if on_scr && x1 > link_x0 {
+                    Hal.blend_rect(link_x0, sy + 17, x1 - link_x0, 1, th.info_col, 110)
+                    web_record_link(mut os, link_x0, sy, x1 - link_x0, 20, href_s, href_l)
                 }
+                if end_link { in_link = false }
             }
-            i = if close < plen { close + 1 } else { plen }
-        } else if mode_skip != 0 {
-            i += 1
-        } else if ch == 38 {
-            let out_c: u32 = 38
-            if web_prefix_match(i + 1, plen, "lt;") { out_c = 60; i += 4 }
-            else if web_prefix_match(i + 1, plen, "gt;") { out_c = 62; i += 4 }
-            else if web_prefix_match(i + 1, plen, "amp;") { out_c = 38; i += 5 }
-            else if web_prefix_match(i + 1, plen, "quot;") { out_c = 34; i += 6 }
-            else if web_prefix_match(i + 1, plen, "#39;") { out_c = 39; i += 5 }
-            else if web_prefix_match(i + 1, plen, "#x27;") { out_c = 39; i += 6 }
-            else if web_prefix_match(i + 1, plen, "apos;") { out_c = 39; i += 6 }
-            else if web_prefix_match(i + 1, plen, "nbsp;") { out_c = 32; i += 6 }
-            else { i += 1 }
-            let sc: u32 = if mode_h1 != 0 { 2 } else { 1 }
-            let fg: u32 = if in_link != 0 { th.info_col } else if mode_h1 != 0 || mode_h2 != 0 { th.accent_hi } else if mode_code != 0 { th.ok_col } else { th.text_main }
-            if cx + 8 * sc > max_x {
-                if in_link != 0 && cx > link_x0 && link_vy0 >= scroll_y && (link_vy0 - scroll_y) + 18 < vh {
-                    let sy_l: u32 = vy + (link_vy0 - scroll_y)
-                    let lw: u32 = cx - link_x0
-                    Hal.fill_rect(link_x0, sy_l + 16, lw, 1, th.info_col)
-                    web_record_link(mut os, link_x0, sy_l, lw, 18, link_href_s, link_href_l)
+            if brk {
+                let new_li: bool = web_tag_match(t, close, "li")
+                let dirty: bool = cx > left_m * 64
+                if dirty { v_y += line_h; gap_done = 0 } else if hard { v_y += step; gap_done = 0 }
+                if gap > gap_done { v_y += gap - gap_done; gap_done = gap }
+                space = false
+                line_h = if mode_h1 { 32 } else { step }
+                if web_tag_match(t, close, "pre") { mode_pre = true } else if web_tag_match(t, close, "/pre") { mode_pre = false }
+                if web_tag_match(t, close, "blockquote") { mode_quote = true } else if web_tag_match(t, close, "/blockquote") { mode_quote = false }
+                if !hard { in_li = new_li }
+                let lm: u32 = base_x + (if mode_quote { 18 } else { 0 }) + (if in_li { 18 } else { 0 })
+                let vis: bool = draw && v_y >= scroll_y && (v_y - scroll_y) + 24 <= vh
+                if new_li && vis { Hal.fill_circle(lm - 11, vy + (v_y - scroll_y) + 8, 2, th.text_dim) }
+                if web_tag_match(t, close, "hr") {
+                    if vis { Hal.fill_rect(base_x, vy + (v_y - scroll_y), col_w, 1, th.border_dim) }
+                    v_y += 11
+                    gap_done = 10
                 }
-                cx = left_m; v_y += if mode_h1 != 0 { h1_step } else { line_step }
-                if in_link != 0 { link_x0 = cx; link_vy0 = v_y }
+                cx = lm * 64
+                link_x0 = lm
             }
-            if v_y >= scroll_y && (v_y - scroll_y) + 16 * sc <= vh - 6 {
-                let sy_c: u32 = vy + (v_y - scroll_y)
-                if mode_quote != 0 && cx == left_m { Hal.fill_rect(base_x + 4, sy_c, 3, 16, th.accent) }
-                if mode_code != 0 { Hal.fill_rect(cx, sy_c, 8, 16, th.bg_void) }
-                Hal.draw_char_trans(cx, sy_c, out_c, fg, sc)
-                if mode_b != 0 && find_hl_rem == 0 { Hal.draw_char_trans(cx + 1, sy_c, out_c, fg, sc) }
-            }
-            cx += 8 * sc
-        } else if ch == 10 {
-            find_hl_rem = 0
-            if cx > left_m {
-                if in_link != 0 && cx > link_x0 && link_vy0 >= scroll_y && (link_vy0 - scroll_y) + 18 < vh {
-                    let sy_l: u32 = vy + (link_vy0 - scroll_y)
-                    let lw: u32 = cx - link_x0
-                    Hal.fill_rect(link_x0, sy_l + 16, lw, 1, th.info_col)
-                    web_record_link(mut os, link_x0, sy_l, lw, 18, link_href_s, link_href_l)
-                }
-                cx = left_m; v_y += if mode_h1 != 0 { h1_step } else { line_step }
-                if in_link != 0 { link_x0 = cx; link_vy0 = v_y }
-            }
-            i += 1
-        } else if ch >= 32 && ch <= 126 {
-            if os.web_find_open != 0 && os.web_find_len > 0 && find_hl_rem == 0 {
-                if web_find_match_at(i, plen, os.web_find_len) {
-                    find_hl_rem = os.web_find_len
-                    os.web_find_hits += 1
-                }
-            }
-            let sc: u32 = if mode_h1 != 0 { 2 } else { 1 }
-            let fg: u32 = if find_hl_rem > 0 { 0x09090B } else if in_link != 0 { th.info_col } else if mode_h1 != 0 || mode_h2 != 0 { th.accent_hi } else if mode_code != 0 { th.ok_col } else { th.text_main }
-            if ch != 32 && cx > left_m && (i == 0 || Hal.mem_read(WEB_PAGE_BUF + i - 1) == 32 || Hal.mem_read(WEB_PAGE_BUF + i - 1) == 62) {
-                let wl: u32 = 0
-                while (i + wl < plen && wl < 24) {
-                    let wc: u32 = Hal.mem_read(WEB_PAGE_BUF + i + wl)
-                    if wc <= 32 || wc == 60 { break }
-                    wl += 1
-                }
-                if wl > 0 && cx + wl * 8 * sc > max_x && left_m + wl * 8 * sc <= max_x {
-                    if in_link != 0 && cx > link_x0 && link_vy0 >= scroll_y && (link_vy0 - scroll_y) + 18 < vh {
-                        let sy_l: u32 = vy + (link_vy0 - scroll_y)
-                        let lw: u32 = cx - link_x0
-                        Hal.fill_rect(link_x0, sy_l + 16, lw, 1, th.info_col)
-                        web_record_link(mut os, link_x0, sy_l, lw, 18, link_href_s, link_href_l)
-                    }
-                    cx = left_m; v_y += if mode_h1 != 0 { h1_step } else { line_step }
-                    if in_link != 0 { link_x0 = cx; link_vy0 = v_y }
-                }
-            }
-            if cx + 8 * sc > max_x {
-                if in_link != 0 && cx > link_x0 && link_vy0 >= scroll_y && (link_vy0 - scroll_y) + 18 < vh {
-                    let sy_l: u32 = vy + (link_vy0 - scroll_y)
-                    let lw: u32 = cx - link_x0
-                    Hal.fill_rect(link_x0, sy_l + 16, lw, 1, th.info_col)
-                    web_record_link(mut os, link_x0, sy_l, lw, 18, link_href_s, link_href_l)
-                }
-                cx = left_m; v_y += if mode_h1 != 0 { h1_step } else { line_step }
-                if in_link != 0 { link_x0 = cx; link_vy0 = v_y }
-            }
-            if v_y >= scroll_y && (v_y - scroll_y) + 16 * sc <= vh - 6 {
-                let sy_c: u32 = vy + (v_y - scroll_y)
-                if mode_quote != 0 && cx == left_m { Hal.fill_rect(base_x + 4, sy_c, 3, 16, th.accent) }
-                if find_hl_rem > 0 { Hal.fill_rect(cx, sy_c, 8 * sc, 16 * sc, 0xF59E0B) }
-                else if mode_code != 0 { Hal.fill_rect(cx, sy_c, 8, 16, th.bg_void) }
-                Hal.draw_char_trans(cx, sy_c, ch, fg, sc)
-                if mode_b != 0 && find_hl_rem == 0 { Hal.draw_char_trans(cx + 1, sy_c, ch, fg, sc) }
-            }
-            if find_hl_rem > 0 { find_hl_rem -= 1 }
-            cx += 8 * sc
-            i += 1
-        } else {
-            i += 1
+            continue
         }
-    }
+        if mode_skip { i += 1; continue }
 
-    if os.web_find_open != 0 && os.web_find_len > 0 {
-        let fy: u32 = by + 26
-        let fx: u32 = draw_u64_trans(p.cx + 382, fy + 4, os.web_find_hits.to_u64(), if os.web_find_hits > 0 { th.ok_col } else { th.warn_col }, 1)
-        draw_text_trans(fx + 6, fy + 4, "visible hits (Enter = Next)", th.text_dim, 1)
-    }
+        // Whitespace collapses outside <pre>
+        if !mode_pre && (ch == 32 || ch == 10 || ch == 13 || ch == 9) {
+            if cx > left_m * 64 { space = true }
+            word = false
+            if hl_rem > 0 { hl_rem -= 1 }
+            i += 1
+            continue
+        }
+        if mode_pre && ch == 10 {
+            v_y += step
+            gap_done = 0
+            cx = left_m * 64
+            i += 1
+            continue
+        }
 
-    if vh > 36 && vw > 20 {
-        let sbx: u32 = vx + vw - 10
-        let sby: u32 = vy + 10
-        let sbh: u32 = vh - 20
-        Hal.fill_rounded_rect(sbx, sby, 5, sbh, 2, th.bg_void)
-        let thumb_h: u32 = if sbh > 48 { 40 } else { 16 }
-        let max_off: u32 = if sbh > thumb_h { sbh - thumb_h } else { 1 }
-        let clamped_s: u32 = if os.web_scroll > 8000 { 8000 } else { os.web_scroll }
-        let thumb_y: u32 = sby + (clamped_s * max_off) / 8000
-        Hal.fill_rounded_rect(sbx, thumb_y, 5, thumb_h, 2, th.accent)
+        // Decode one character
+        let c: u32 = ch
+        let adv_i: u32 = 1
+        if ch == 38 {
+            if web_prefix_match(i + 1, plen, "lt;") { c = 60; adv_i = 4 }
+            else if web_prefix_match(i + 1, plen, "gt;") { c = 62; adv_i = 4 }
+            else if web_prefix_match(i + 1, plen, "amp;") { adv_i = 5 }
+            else if web_prefix_match(i + 1, plen, "quot;") { c = 34; adv_i = 6 }
+            else if web_prefix_match(i + 1, plen, "#39;") { c = 39; adv_i = 5 }
+            else if web_prefix_match(i + 1, plen, "#x27;") { c = 39; adv_i = 6 }
+            else if web_prefix_match(i + 1, plen, "apos;") { c = 39; adv_i = 6 }
+            else if web_prefix_match(i + 1, plen, "nbsp;") { c = 32; adv_i = 6 }
+        }
+        if c < 32 || c > 126 { i += 1; continue }
+
+        let mono: bool = mode_code || mode_pre
+        let wt: u32 = if mode_h1 { 2 } else if mode_h2 || mode_b { 1 } else { 0 }
+        let adv: u32 = if mono { 8 * 64 } else { Hal.ui_char_adv64(c, wt) }
+
+        // At the start of a word: wrap if the whole word does not fit
+        let wrap: bool = false
+        if !word && !mode_pre {
+            let sp: u32 = if space { Hal.ui_char_adv64(32, 0) } else { 0 }
+            let ww: u32 = 0
+            let k: u32 = i
+            while (k < plen && k < i + 48) {
+                let wc: u32 = Hal.mem_read(WEB_PAGE_BUF + k)
+                if wc <= 32 || wc == 60 { break }
+                ww += if mono { 8 * 64 } else { Hal.ui_char_adv64(if wc > 126 { 32 } else { wc }, wt) }
+                k += 1
+            }
+            if cx > left_m * 64 && cx + sp + ww > max_x * 64 && (space || ww <= (max_x - left_m) * 64) { wrap = true }
+            else {
+                // Keep a code run's background off the space before it
+                cx += sp
+            }
+            space = false
+            word = true
+        }
+        if cx + adv > max_x * 64 { wrap = true }
+        if wrap {
+            let x1: u32 = (cx + 32) / 64
+            if in_link && on_scr && x1 > link_x0 {
+                Hal.blend_rect(link_x0, sy + 17, x1 - link_x0, 1, th.info_col, 110)
+                web_record_link(mut os, link_x0, sy, x1 - link_x0, 20, href_s, href_l)
+            }
+            v_y += line_h
+            cx = left_m * 64
+            link_x0 = left_m
+        }
+        gap_done = 0
+
+        if mode != 1 && os.web_find_open != 0 && os.web_find_len > 0 && hl_rem == 0 && web_find_match_at(i, plen, os.web_find_len) {
+            hl_rem = os.web_find_len
+            if mode == 2 {
+                if first_y == 0xFFFFFFFF { first_y = v_y }
+                if next_y == 0xFFFFFFFF && v_y > scroll_y + 24 { next_y = v_y }
+            }
+        }
+
+        if draw && v_y >= scroll_y && (v_y - scroll_y) + 24 <= vh {
+            let x: u32 = (cx + 32) / 64
+            let y: u32 = vy + (v_y - scroll_y)
+            let w: u32 = (cx + adv + 32) / 64 - x
+            if mode_quote && cx == left_m * 64 { Hal.fill_rect(base_x, y, 2, line_h, th.border_dim) }
+            let fg: u32 = if hl_rem > 0 { 0x09090B } else if in_link { th.info_col } else { th.text_main }
+            if hl_rem > 0 {
+                Hal.fill_rect(x, y, w, if mode_h1 { 24 } else { 18 }, 0xF59E0B)
+                if hl_rem == os.web_find_len { os.web_find_hits += 1 }
+            } else if mode_code && !mode_pre { Hal.fill_rect(x, y - 1, w, 18, th.pill_act) }
+            if mono { Hal.draw_char_trans(x, y, c, fg, 1) }
+            else { let _ = Hal.draw_char_ui(x, y, c, fg, wt) }
+        }
+        if hl_rem > 0 { hl_rem -= 1 }
+        cx += adv
+        i += adv_i
     }
+    if mode == 2 { return if next_y != 0xFFFFFFFF { next_y } else { first_y } }
+    v_y + line_h + 24
+}
+
+fn web_v5_find_next(p: Pane, app: AppV2State, mut os: OsState, th: Theme) needs { Hal } {
+    let y: u32 = web_flow(mut os, 2, p.cx, p.cy, p.cw, 400, app.web_reader_mode != 0, th)
+    if y != 0xFFFFFFFF { os.web_scroll = if y > 40 { y - 40 } else { 0 } }
 }
 
 fn draw_web_v5_pane(p: Pane, mut app: AppV2State, mut os: OsState, th: Theme) needs { Hal } {
@@ -2003,7 +1952,7 @@ fn web_v5_handle_click(mx: u32, my: u32, p0: Pane, mut app: AppV2State, mut os: 
                 Hal.web_embed_mouse(2, vr.w / 2, vr.h / 2, 5)
                 return V2_ACT_NONE
             }
-            if os.web_scroll + 80 <= 8000 { os.web_scroll += 80 }
+            if os.web_scroll + 80 <= 60000 { os.web_scroll += 80 }
             return V2_ACT_REDRAW_PANE
         }
         return V2_ACT_NONE
@@ -2026,7 +1975,7 @@ fn web_v5_handle_click(mx: u32, my: u32, p0: Pane, mut app: AppV2State, mut os: 
     // Row 2.5: Find bar clicks (web_find_btn_rect)
     if os.web_find_open != 0 && my >= fy && my < fy + 24 {
         if rect_hit(web_find_btn_rect(p0, 0), mx, my) {
-            web_find_jump_next(mut os, p0.cw)
+            web_v5_find_next(p0, app, mut os, blood_theme())
             return V2_ACT_REDRAW_PANE
         } else if rect_hit(web_find_btn_rect(p0, 1), mx, my) {
             os.web_find_open = 0
@@ -2186,7 +2135,7 @@ fn web_v5_handle_key(key: u32, p0: Pane, mut app: AppV2State, mut os: OsState) -
             os.web_find_open = 0
             return V2_ACT_REDRAW_PANE
         } else if key == 10 {
-            web_find_jump_next(mut os, p0.cw)
+            web_v5_find_next(p0, app, mut os, blood_theme())
             return V2_ACT_REDRAW_PANE
         } else if key == 8 {
             if os.web_find_len > 0 {
@@ -2214,7 +2163,7 @@ fn web_v5_handle_key(key: u32, p0: Pane, mut app: AppV2State, mut os: OsState) -
         return V2_ACT_REDRAW_PANE
     } else if key == KEY_DOWN || key == KEY_PGDN || key == 32 {
         let step: u32 = if key == KEY_PGDN || key == 32 { 140 } else { 50 }
-        if os.web_scroll + step <= 8000 { os.web_scroll += step }
+        if os.web_scroll + step <= 60000 { os.web_scroll += step }
         return V2_ACT_REDRAW_PANE
     } else if key == 8 {
         if os.web_hist_idx > 0 {
@@ -2237,7 +2186,7 @@ fn web_v5_handle_key(key: u32, p0: Pane, mut app: AppV2State, mut os: OsState) -
 fn tasks_v2_ensure_file() -> u32 needs { Hal } {
     let fid: u32 = fs_find_str("tasks.txt")
     if fid < FS_MAX_FILES { return fid }
-    fs_create_str("tasks.txt", "[ ] Explore BloodOS v2.2 features\n[ ] Try BloodScript v2 variables\n[ ] Test BloodWeb tabs & Reader\n[x] Boot zero-heap BloodOS kernel\n")
+    fs_create_str("tasks.txt", "[ ] Explore BloodOS v2.5\n[ ] Try BloodScript v2 variables\n[ ] Test BloodWeb tabs & Reader\n[x] Boot zero-heap BloodOS kernel\n")
 }
 
 fn tasks_v2_count(fid: u32) -> u32 needs { Hal } {
@@ -2271,7 +2220,7 @@ fn tasks_v2_done_count(fid: u32) -> u32 needs { Hal } {
     done
 }
 
-fn tasks_v2_toggle_index(fid: u32, target_idx: u32, theme_id: u32) -> bool needs { Hal } {
+fn tasks_v2_toggle_index(fid: u32, target_idx: u32) -> bool needs { Hal } {
     if fid >= FS_MAX_FILES || fs_used(fid) == 0 { return false }
     let sz: u32 = fs_size(fid)
     let idx: u32 = 0
@@ -2296,7 +2245,7 @@ fn tasks_v2_toggle_index(fid: u32, target_idx: u32, theme_id: u32) -> bool needs
                     fs_data_write(fid, pos + 3, 32)  // ' '
                     fs_set_size(fid, sz + 4)
                 }
-                let _ = Hal.disk_save(theme_id)
+                let _ = Hal.disk_save()
                 return true
             }
             idx += 1
@@ -2306,7 +2255,7 @@ fn tasks_v2_toggle_index(fid: u32, target_idx: u32, theme_id: u32) -> bool needs
     false
 }
 
-fn tasks_v2_add_from_cmd(start: u32, len: u32, theme_id: u32) -> bool needs { Hal } {
+fn tasks_v2_add_from_cmd(start: u32, len: u32) -> bool needs { Hal } {
     if len == 0 { return false }
     let fid: u32 = tasks_v2_ensure_file()
     if fid >= FS_MAX_FILES || fs_used(fid) == 0 { return false }
@@ -2326,7 +2275,7 @@ fn tasks_v2_add_from_cmd(start: u32, len: u32, theme_id: u32) -> bool needs { Ha
     }
     fs_data_write(fid, sz + 4 + len, 10)
     fs_set_size(fid, sz + 4 + len + 1)
-    let _ = Hal.disk_save(theme_id)
+    let _ = Hal.disk_save()
     true
 }
 
@@ -2359,7 +2308,7 @@ fn app_v2_tick_1hz(mut app: AppV2State) -> bool needs { Hal } {
 // ---- Clock geometry (shared by draw_clock_v2_body + clock_v2_handle_click) ----
 // ids: 0 TZ-, 1 TZ+, 2 brightness slider, 3 start/pause, 4 reset, 5 25m pomo, 6 stopwatch,
 //      7 tasks scroll up, 8 tasks scroll down
-fn clock_tasks_on(p: Pane) -> bool { p.ch >= 588 }
+fn clock_tasks_on(p: Pane) -> bool { p.ch >= 564 }
 
 fn clock_tasks_h(p: Pane) -> u32 {
     let card_h: u32 = if p.ch > 506 { p.ch - 506 } else { 82 }
@@ -2371,14 +2320,14 @@ fn clock_slider_w(p: Pane) -> u32 { if p.cw > 200 { p.cw - 178 } else { 80 } }
 fn clock_btn_rect(p: Pane, id: u32) -> Rect {
     let sy: u32 = p.cy + 178
     let ty_card: u32 = p.cy + 502
-    if id == 0 { return rect_new(p.cx + 24, p.cy + 100, 28, 24) }
-    if id == 1 { return rect_new(p.cx + 128, p.cy + 100, 28, 24) }
+    if id == 0 { return rect_new(p.cx + 16, p.cy + 100, 28, 24) }
+    if id == 1 { return rect_new(p.cx + 120, p.cy + 100, 28, 24) }
     if id == 2 { return rect_new(p.cx + 114, p.cy + 137, clock_slider_w(p), 18) }
     if p.ch >= 302 {
-        if id == 3 { return rect_new(p.cx + 20, sy + 86, 82, 24) }
-        if id == 4 { return rect_new(p.cx + 108, sy + 86, 68, 24) }
-        if id == 5 && p.cw > 296 { return rect_new(p.cx + 182, sy + 86, 96, 24) }
-        if id == 6 && p.cw > 346 { return rect_new(p.cx + 284, sy + 86, 44, 24) }
+        if id == 3 { return rect_new(p.cx + 16, sy + 82, 82, 24) }
+        if id == 4 { return rect_new(p.cx + 104, sy + 82, 68, 24) }
+        if id == 6 && p.cw > 296 { return rect_new(p.cx + 190, sy + 82, 88, 24) }
+        if id == 5 && p.cw > 396 { return rect_new(p.cx + 282, sy + 82, 100, 24) }
     }
     if clock_tasks_on(p) && p.cw > 360 {
         if id == 7 { return rect_new(p.cx + p.cw - 60, ty_card + 5, 24, 20) }
@@ -2398,108 +2347,117 @@ fn clock_task_vis_rows(p: Pane) -> u32 {
     if v > 4 { 4 } else { v }
 }
 
+fn cal_dow_label(col: u32) -> str {
+    if col == 0 { "Su" } else if col == 1 { "Mo" } else if col == 2 { "Tu" }
+    else if col == 3 { "We" } else if col == 4 { "Th" } else if col == 5 { "Fr" }
+    else { "Sa" }
+}
+
 fn draw_clock_v2_body(p: Pane, app: AppV2State, os: OsState, th: Theme) needs { Hal } {
     // Card 1: Clock, Timezone & Brightness (p.cy + 6 .. p.cy + 168)
-    Hal.fill_rounded_rect(p.cx, p.cy + 6, p.cw, 162, 10, th.card_bg)
-    Hal.draw_rounded_border(p.cx, p.cy + 6, p.cw, 162, 10, th.border_dim)
-    draw_text_trans(p.cx + 16, p.cy + 16, "CLOCK & DISPLAY", th.text_dim, 1)
+    Hal.fill_rounded_rect(p.cx, p.cy + 6, p.cw, 162, 12, th.card_bg)
+    Hal.blend_rounded_border(p.cx, p.cy + 6, p.cw, 162, 12, hairline_col(th), hairline_alpha(th))
+    let _ = draw_ui_text(p.cx + 16, p.cy + 18, "Clock and display", th.text_dim, 3)
     let yr0: u32 = Hal.rtc_year()
     let mo0: u32 = Hal.rtc_month()
     let dy0: u32 = Hal.rtc_day()
     if p.cw > 380 {
         let wd: str = weekday_name(day_of_week(yr0, mo0, dy0))
-        let wx: u32 = p.cx + p.cw - 16 - text_px(wd, 1) - 8 - 16 - 8 - 24
-        draw_text_trans(wx, p.cy + 16, wd, th.text_dim, 1)
-        let x2: u32 = draw_2digit_trans(wx + text_px(wd, 1) + 8, p.cy + 16, dy0, th.text_main, 1)
-        draw_text_trans(x2 + 8, p.cy + 16, month_abbr(mo0), th.text_main, 1)
+        let mn: str = month_name(mo0)
+        let date_w: u32 = ui_text_px(wd, 0) + 8 + ui_u64_px(dy0.to_u64(), 1) + 4 + ui_text_px(mn, 1)
+        let x1_d: u32 = draw_ui_text(p.cx + p.cw - 16 - date_w, p.cy + 18, wd, th.text_dim, 0)
+        let x2_d: u32 = draw_ui_u64(x1_d + 8, p.cy + 18, dy0.to_u64(), th.text_main, 1)
+        let _ = draw_ui_text(x2_d + 4, p.cy + 18, mn, th.text_main, 1)
     }
 
-    let tx: u32 = p.cx + 24
-    let ty: u32 = p.cy + 40
-    let x1: u32 = draw_2digit_trans(tx, ty, local_hour(), th.text_main, 3)
-    Hal.draw_char_trans(x1, ty, 58, th.accent_hi, 3)
-    let x2: u32 = draw_2digit_trans(x1 + 24, ty, Hal.rtc_min(), th.text_main, 3)
-    Hal.draw_char_trans(x2, ty, 58, th.accent_hi, 3)
-    let _ = draw_2digit_trans(x2 + 24, ty, Hal.rtc_sec(), th.text_dim, 3)
+    let hx1: u32 = draw_ui_time(p.cx + 14, p.cy + 45, local_hour(), Hal.rtc_min(), th.text_main, th.accent, 4)
+    let _ = draw_ui_2tab(hx1 + 10, p.cy + 68, Hal.rtc_sec(), th.text_dim, 5)
 
-    // Timezone controls: [-] [UTC+1] [+]
+    // Timezone stepper: [-] UTC+1 [+]
+    Hal.fill_rounded_rect(p.cx + 16, p.cy + 100, 132, 24, 8, th.pill_act)
     let tm: Rect = clock_btn_rect(p, 0)
-    Hal.fill_rounded_rect(tm.x, tm.y, tm.w, tm.h, 8, th.win_title)
-    Hal.fill_rect(tm.x + 9, tm.y + 11, 10, 2, th.text_main)
-    Hal.fill_rounded_rect(p.cx + 56, p.cy + 100, 68, 24, 8, th.bg_void)
-    let _ = draw_tz_label(p.cx + 64, p.cy + 104, th.text_main)
-    let tp: Rect = clock_btn_rect(p, 1)
-    Hal.fill_rounded_rect(tp.x, tp.y, tp.w, tp.h, 8, th.win_title)
-    Hal.fill_rect(tp.x + 9, tp.y + 11, 10, 2, th.text_main)
-    Hal.fill_rect(tp.x + 13, tp.y + 7, 2, 10, th.text_main)
+    Hal.fill_rect(tm.x + 9, tm.y + 11, 10, 2, th.text_dim)
+    draw_tz_label(p.cx + 44, p.cy + 105, 76, th.text_main)
+    draw_icon_center(22, clock_btn_rect(p, 1), th.text_dim)
 
     // Brightness slider (20%..100%)
     let br: u32 = Hal.get_brightness()
-    draw_text_trans(p.cx + 24, p.cy + 138, "Brightness", th.text_dim, 1)
+    let _ = draw_ui_text(p.cx + 16, p.cy + 139, "Brightness", th.text_dim, 0)
     let sr: Rect = clock_btn_rect(p, 2)
     let sl_x: u32 = sr.x
     let sl_w: u32 = sr.w
-    Hal.fill_rounded_rect(sl_x, p.cy + 142, sl_w, 8, 3, th.bg_void)
+    Hal.fill_rounded_rect(sl_x, p.cy + 143, sl_w, 6, 3, th.pill_act)
     let fill_w: u32 = if br >= 20 { ((br - 20) * sl_w) / 80 } else { 0 }
-    if fill_w > 6 { Hal.fill_rounded_rect(sl_x, p.cy + 142, fill_w, 8, 3, th.accent) }
-    let knob_x: u32 = if fill_w > 7 { sl_x + fill_w - 7 } else { sl_x }
-    Hal.fill_rounded_rect(knob_x, sr.y, 14, 18, 6, th.accent_hi)
-    let bp: u32 = draw_u64_trans(sl_x + sl_w + 10, p.cy + 138, br.to_u64(), th.text_main, 1)
-    draw_text_trans(bp, p.cy + 138, "%", th.text_dim, 1)
+    if fill_w > 6 { Hal.fill_rounded_rect(sl_x, p.cy + 143, fill_w, 6, 3, th.accent) }
+    let knob_cx: u32 = if fill_w > 8 { sl_x + fill_w } else { sl_x + 8 }
+    let knob_cy: u32 = p.cy + 146
+    Hal.draw_shadow_soft(knob_cx - 8, knob_cy - 8, 16, 16, 8, 5, 90)
+    Hal.fill_circle(knob_cx, knob_cy, 8, 0xFFFFFF)
+    let bp: u32 = draw_ui_u64(sl_x + sl_w + 16, p.cy + 139, br.to_u64(), th.text_main, 1)
+    let _ = draw_ui_text(bp + 1, p.cy + 139, "%", th.text_dim, 0)
 
     // Card 2: Stopwatch & 25-min Pomodoro (p.cy + 178 .. p.cy + 296)
     let sy: u32 = p.cy + 178
     if p.ch >= 302 {
-        Hal.fill_rounded_rect(p.cx, sy, p.cw, 118, 10, th.card_bg)
-        Hal.draw_rounded_border(p.cx, sy, p.cw, 118, 10, if app.pomo_done_flash > 0 { th.ok_col } else { th.border_dim })
+        Hal.fill_rounded_rect(p.cx, sy, p.cw, 118, 12, th.card_bg)
+        Hal.blend_rounded_border(p.cx, sy, p.cw, 118, 12, if app.pomo_done_flash > 0 { th.ok_col } else { hairline_col(th) }, if app.pomo_done_flash > 0 { 220 } else { hairline_alpha(th) })
         let is_pomo: bool = (app.pomo_mode != 0)
-        draw_text_trans(p.cx + 16, sy + 10, if is_pomo { "FOCUS TIMER  (25 min)" } else { "STOPWATCH" }, th.text_dim, 1)
+        let _ = draw_ui_text(p.cx + 16, sy + 12, if is_pomo { "Focus timer" } else { "Stopwatch" }, th.text_dim, 3)
 
         let disp_s: u32 = if is_pomo { app.pomo_secs } else { os.sw_secs }
         let is_run: bool = if is_pomo { app.pomo_running != 0 } else { os.sw_running != 0 }
         let mins: u32 = (disp_s / 60) % 100
         let secs: u32 = disp_s % 60
-        let s1: u32 = draw_2digit_trans(p.cx + 20, sy + 34, mins, th.text_main, 3)
-        Hal.draw_char_trans(s1, sy + 34, 58, if is_run { th.ok_col } else { th.text_dim }, 3)
-        let s2: u32 = draw_2digit_trans(s1 + 24, sy + 34, secs, th.text_main, 3)
+        let s2: u32 = draw_ui_time(p.cx + 15, sy + 44, mins, secs, th.text_main, if is_run { th.ok_col } else { th.text_dim }, 5)
         if app.pomo_done_flash > 0 && p.cw > 290 {
-            draw_text_trans(s2 + 16, sy + 46, "Done - take a break!", th.ok_col, 1)
+            Hal.fill_circle(s2 + 18, sy + 53, 4, th.ok_col)
+            let _ = draw_ui_text(s2 + 28, sy + 46, "Done - take a break!", th.ok_col, 1)
         } else if is_pomo && p.cw > 280 {
-            draw_text_trans(s2 + 16, sy + 46, if is_run { "Focusing" } else { "Paused" }, if is_run { th.ok_col } else { th.warn_col }, 1)
+            let st_col: u32 = if is_run { th.ok_col } else { th.warn_col }
+            Hal.fill_circle(s2 + 18, sy + 49, 4, st_col)
+            let _ = draw_ui_text(s2 + 28, sy + 42, if is_run { "Focusing" } else { "Paused" }, st_col, 1)
+            // Sleek focus progress bar
+            let pb_x: u32 = s2 + 14
+            let pb_max_w: u32 = if p.cx + p.cw > pb_x + 20 { (p.cx + p.cw) - pb_x - 20 } else { 0 }
+            let pb_w: u32 = if pb_max_w > 130 { 130 } else { pb_max_w }
+            if pb_w >= 40 {
+                Hal.fill_rounded_rect(pb_x, sy + 64, pb_w, 6, 3, th.bg_void)
+                let elapsed: u32 = if POMO_DEFAULT_SECS >= app.pomo_secs { POMO_DEFAULT_SECS - app.pomo_secs } else { 0 }
+                let pf_w: u32 = (elapsed * pb_w) / POMO_DEFAULT_SECS
+                if pf_w > 4 { Hal.fill_rounded_rect(pb_x, sy + 64, pf_w, 6, 3, th.accent) }
+            }
         }
 
-        // Buttons: [Start/Pause] [Reset] [25m Focus] [Stopwatch]
-        let b3: Rect = clock_btn_rect(p, 3)
-        Hal.fill_rounded_rect(b3.x, b3.y, b3.w, b3.h, 8, if is_run { th.pill_act } else { th.accent })
-        draw_text_center(b3.x, b3.w, b3.y + 4, if is_run { "Pause" } else { "Start" }, if is_run { th.text_main } else { 0xFFFFFF }, 1)
-        let b4: Rect = clock_btn_rect(p, 4)
-        Hal.fill_rounded_rect(b4.x, b4.y, b4.w, b4.h, 8, th.win_title)
-        draw_text_center(b4.x, b4.w, b4.y + 4, "Reset", th.text_main, 1)
-        let b5: Rect = clock_btn_rect(p, 5)
-        if b5.w > 0 {
-            Hal.fill_rounded_rect(b5.x, b5.y, b5.w, b5.h, 8, if is_pomo { th.accent } else { th.win_title })
-            draw_text_center(b5.x, b5.w, b5.y + 4, "25m Focus", if is_pomo { 0xFFFFFF } else { th.text_main }, 1)
-        }
+        // Buttons: [Start/Pause] [Reset] [25m Focus] [SW]
+        draw_button(clock_btn_rect(p, 3), if is_run { "Pause" } else { "Start" }, true, th)
+        draw_button(clock_btn_rect(p, 4), "Reset", false, th)
         let b6: Rect = clock_btn_rect(p, 6)
         if b6.w > 0 {
-            Hal.fill_rounded_rect(b6.x, b6.y, b6.w, b6.h, 8, if !is_pomo { th.pill_act } else { th.win_title })
-            draw_text_center(b6.x, b6.w, b6.y + 4, "SW", if !is_pomo { th.text_main } else { th.text_dim }, 1)
+            draw_item_bg(b6, 8, !is_pomo, false, th)
+            draw_ui_text_center(b6.x, b6.w, b6.y + 5, "Stopwatch", if !is_pomo { th.text_main } else { th.text_dim }, 0)
+        }
+        let b5: Rect = clock_btn_rect(p, 5)
+        if b5.w > 0 {
+            draw_item_bg(b5, 8, is_pomo, false, th)
+            draw_ui_text_center(b5.x, b5.w, b5.y + 5, "25 min focus", if is_pomo { th.text_main } else { th.text_dim }, 0)
         }
     }
 
     // Card 3: Compact Monthly Calendar (p.cy + 306 .. p.cy + 492)
     let cy_cal: u32 = p.cy + 306
     if p.ch >= 496 {
-        Hal.fill_rounded_rect(p.cx, cy_cal, p.cw, 186, 10, th.card_bg)
-        Hal.draw_rounded_border(p.cx, cy_cal, p.cw, 186, 10, th.border_dim)
+        Hal.fill_rounded_rect(p.cx, cy_cal, p.cw, 186, 12, th.card_bg)
+        Hal.blend_rounded_border(p.cx, cy_cal, p.cw, 186, 12, hairline_col(th), hairline_alpha(th))
         let yr: u32 = yr0
         let mo: u32 = mo0
         let today: u32 = dy0
-        draw_text_trans(p.cx + 16, cy_cal + 10, "CALENDAR", th.text_dim, 1)
-        let mx_t: u32 = draw_text_ret(p.cx + 96, cy_cal + 10, month_name(mo), th.text_main)
-        let _ = draw_u64_trans(mx_t + 8, cy_cal + 10, yr.to_u64(), th.text_main, 1)
+        let mx_t: u32 = draw_ui_text(p.cx + 16, cy_cal + 12, month_name(mo), th.text_main, 1)
+        let _ = draw_ui_u64(mx_t + 5, cy_cal + 12, yr.to_u64(), th.text_dim, 0)
 
-        draw_text_trans(p.cx + 20, cy_cal + 32, "Su   Mo   Tu   We   Th   Fr   Sa", th.text_dim, 1)
+        for col_h in 0..7 {
+            let hx: u32 = p.cx + 14 + col_h.to_u32() * 40
+            draw_ui_text_center(hx, 22, cy_cal + 33, cal_dow_label(col_h.to_u32()), th.text_dim, 3)
+        }
         let first_d: u32 = cal_first_dow(yr, mo)
         let ndays: u32 = cal_days_in_month(yr, mo)
         for d in 1..(ndays + 1) {
@@ -2507,14 +2465,12 @@ fn draw_clock_v2_body(p: Pane, app: AppV2State, os: OsState, th: Theme) needs { 
             let row: u32 = cell / 7
             let col: u32 = cell % 7
             if row < 6 {
-                let dx: u32 = p.cx + 18 + col * 40
-                let dy: u32 = cy_cal + 52 + row * 21
-                if d == today {
-                    Hal.fill_rounded_rect(dx - 4, dy - 2, 26, 19, 6, th.accent)
-                    let _ = draw_2digit_trans(dx, dy, d, 0xFFFFFF, 1)
-                } else {
-                    let _ = draw_2digit_trans(dx, dy, d, if col == 0 || col == 6 { th.text_dim } else { th.text_main }, 1)
-                }
+                let dx: u32 = p.cx + 14 + col * 40
+                let dy: u32 = cy_cal + 54 + row * 21
+                if d == today { Hal.fill_circle(dx + 11, dy + 7, 10, th.accent) }
+                let dwt: u32 = if d == today { 1 } else { 0 }
+                let nw: u32 = ui_u64_px(d.to_u64(), dwt)
+                let _ = draw_ui_u64(dx + (22 - nw) / 2, dy, d.to_u64(), if d == today { 0xFFFFFF } else if col == 0 || col == 6 { th.text_dim } else { th.text_main }, dwt)
             }
         }
     }
@@ -2523,27 +2479,29 @@ fn draw_clock_v2_body(p: Pane, app: AppV2State, os: OsState, th: Theme) needs { 
     let ty_card: u32 = p.cy + 502
     if clock_tasks_on(p) {
         let clamped_h: u32 = clock_tasks_h(p)
-        Hal.fill_rounded_rect(p.cx, ty_card, p.cw, clamped_h, 10, th.card_bg)
-        Hal.draw_rounded_border(p.cx, ty_card, p.cw, clamped_h, 10, th.border_dim)
+        Hal.fill_rounded_rect(p.cx, ty_card, p.cw, clamped_h, 12, th.card_bg)
+        Hal.blend_rounded_border(p.cx, ty_card, p.cw, clamped_h, 12, hairline_col(th), hairline_alpha(th))
 
         let fid: u32 = tasks_v2_ensure_file()
         let total_t: u32 = tasks_v2_count(fid)
         let done_t: u32 = tasks_v2_done_count(fid)
 
-        draw_text_trans(p.cx + 16, ty_card + 8, "TASKS", th.text_dim, 1)
-        if p.cw > 310 {
-            let dx_c: u32 = draw_u64_trans(p.cx + 72, ty_card + 8, done_t.to_u64(), th.ok_col, 1)
-            Hal.draw_char_trans(dx_c, ty_card + 8, 47, th.text_dim, 1)
-            let dx_t: u32 = draw_u64_trans(dx_c + 8, ty_card + 8, total_t.to_u64(), th.text_main, 1)
-            draw_text_trans(dx_t + 8, ty_card + 8, "done", th.text_dim, 1)
+        let tlx: u32 = draw_ui_text(p.cx + 16, ty_card + 10, "Tasks", th.text_dim, 3)
+        if p.cw > 310 && total_t > 0 {
+            let dxc: u32 = draw_ui_u64(tlx + 8, ty_card + 10, done_t.to_u64(), th.text_main, 3)
+            dxc = draw_ui_text(dxc, ty_card + 10, " of ", th.text_dim, 3)
+            dxc = draw_ui_u64(dxc, ty_card + 10, total_t.to_u64(), th.text_dim, 3)
+            let _ = draw_ui_text(dxc, ty_card + 10, " done", th.text_dim, 3)
         }
         let su: Rect = clock_btn_rect(p, 7)
-        if su.w > 0 {
-            Hal.fill_rounded_rect(su.x, su.y, su.w, su.h, 6, th.win_title)
-            draw_text_center(su.x, su.w, su.y + 2, "^", if app.tasks_scroll > 0 { th.text_main } else { th.text_dim }, 1)
+        if su.w > 0 && total_t > 4 {
+            let uc: u32 = if app.tasks_scroll > 0 { th.text_main } else { th.text_dim }
+            Hal.draw_line(su.x + 8, su.y + 12, su.x + 12, su.y + 8, uc, 230)
+            Hal.draw_line(su.x + 12, su.y + 8, su.x + 16, su.y + 12, uc, 230)
             let sd: Rect = clock_btn_rect(p, 8)
-            Hal.fill_rounded_rect(sd.x, sd.y, sd.w, sd.h, 6, th.win_title)
-            draw_text_center(sd.x, sd.w, sd.y + 2, "v", if app.tasks_scroll + 4 < total_t { th.text_main } else { th.text_dim }, 1)
+            let dc: u32 = if app.tasks_scroll + 4 < total_t { th.text_main } else { th.text_dim }
+            Hal.draw_line(sd.x + 8, sd.y + 8, sd.x + 12, sd.y + 12, dc, 230)
+            Hal.draw_line(sd.x + 12, sd.y + 12, sd.x + 16, sd.y + 8, dc, 230)
         }
 
         if fid < FS_MAX_FILES && fs_used(fid) != 0 && p.cw > 40 {
@@ -2553,7 +2511,6 @@ fn draw_clock_v2_body(p: Pane, app: AppV2State, os: OsState, th: Theme) needs { 
             let idx: u32 = 0
             let drawn: u32 = 0
             let pos: u32 = 0
-            let max_chars: u32 = if p.cw > 84 { (p.cw - 76) / 8 } else { 1 }
             while (pos < sz && drawn < vis_rows) {
                 let le: u32 = pos
                 while (le < sz && fs_data_read(fid, le) != 10) { le += 1 }
@@ -2569,24 +2526,26 @@ fn draw_clock_v2_body(p: Pane, app: AppV2State, os: OsState, th: Theme) needs { 
                             text_s = pos + 3
                             if text_s < le && fs_data_read(fid, text_s) == 32 { text_s += 1 }
                         }
-                        Hal.fill_rounded_rect(rr.x, rr.y, rr.w, rr.h, 6, th.bg_void)
-                        Hal.fill_rounded_rect(p.cx + 16, ry + 2, 16, 16, 4, if is_done { th.ok_col } else { th.win_title })
-                        if !is_done { Hal.draw_rounded_border(p.cx + 16, ry + 2, 16, 16, 4, th.border_dim) }
                         if is_done {
-                            Hal.fill_rect(p.cx + 19, ry + 9, 2, 2, th.win_bg)
-                            Hal.fill_rect(p.cx + 21, ry + 11, 2, 2, th.win_bg)
-                            Hal.fill_rect(p.cx + 23, ry + 9, 2, 2, th.win_bg)
-                            Hal.fill_rect(p.cx + 25, ry + 7, 2, 2, th.win_bg)
-                            Hal.fill_rect(p.cx + 27, ry + 5, 2, 2, th.win_bg)
+                            Hal.fill_rounded_rect(p.cx + 16, ry + 2, 16, 16, 5, th.accent)
+                            Hal.draw_icon(23, p.cx + 16, ry + 2, 0xFFFFFF)
+                        } else {
+                            Hal.blend_rounded_border(p.cx + 16, ry + 2, 16, 16, 5, th.text_dim, 190)
                         }
                         let tlen: u32 = if le >= text_s { le - text_s } else { 0 }
-                        let lim: u32 = if tlen > max_chars { max_chars } else { tlen }
                         let tcol: u32 = if is_done { th.text_dim } else { th.text_main }
-                        for ci in 0..lim {
+                        let tx_t: u32 = p.cx + 42
+                        let tx_lim: u32 = if rr.x + rr.w > 10 { rr.x + rr.w - 10 } else { tx_t }
+                        for ci in 0..tlen {
                             let tc: u32 = fs_data_read(fid, text_s + ci)
                             if tc >= 32 && tc <= 126 {
-                                Hal.draw_char_trans(p.cx + 40 + ci * 8, ry + 2, tc, tcol, 1)
+                                let cw_t: u32 = Hal.ui_char_width(tc, 0)
+                                if tx_t + cw_t >= tx_lim { break }
+                                tx_t += Hal.draw_char_ui(tx_t, ry + 3, tc, tcol, 0)
                             }
+                        }
+                        if is_done && tx_t > p.cx + 42 {
+                            Hal.draw_line(p.cx + 42, ry + 10, tx_t, ry + 10, th.text_dim, 120)
                         }
                         drawn += 1
                     }
@@ -2595,14 +2554,14 @@ fn draw_clock_v2_body(p: Pane, app: AppV2State, os: OsState, th: Theme) needs { 
                 pos = if le < sz { le + 1 } else { sz }
             }
             if total_t == 0 {
-                draw_text_trans(p.cx + 16, ty_card + 38, "No tasks yet. Add one with: task <text>", th.text_dim, 1)
+                let _ = draw_ui_text(p.cx + 16, ty_card + 38, "No tasks yet. In Terminal, type: task buy milk", th.text_dim, 0)
             }
         }
     }
 }
 
 fn draw_clock_v2_pane(p: Pane, focused: bool, ctl: u32, app: AppV2State, os: OsState, th: Theme) needs { Hal } {
-    draw_pane_frame(p, "Clock", "Timer & Tasks", focused, ctl, th)
+    draw_pane_frame(p, "Clock", "Timer and tasks", focused, ctl, th)
     draw_clock_v2_body(p, app, os, th)
 }
 
@@ -2691,7 +2650,7 @@ fn clock_v2_handle_click(mx: u32, my: u32, p1: Pane, mut app: AppV2State, mut os
         for row in 0..vis_rows {
             if rect_hit(clock_task_row_rect(p1, row), mx, my) {
                 let target_idx: u32 = app.tasks_scroll + row
-                if target_idx < total_t && tasks_v2_toggle_index(fid, target_idx, os.theme_id) {
+                if target_idx < total_t && tasks_v2_toggle_index(fid, target_idx) {
                     app.pending_toast = V2_TOAST_TASK_SAVED
                     return V2_ACT_REDRAW_PANE
                 }

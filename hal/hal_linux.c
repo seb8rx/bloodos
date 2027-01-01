@@ -4,7 +4,9 @@
  * with /dev/input/event* keyboard/touchpad, real Wi-Fi + HTTPS (curl), and disk persistence!
  */
 
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -16,6 +18,7 @@
 #include <time.h>
 #include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <signal.h>
 #include <strings.h>
 #include <termios.h>
@@ -32,23 +35,69 @@
 #include <linux/fb.h>
 #include <linux/input.h>
 #include <linux/kd.h>
-
-#include "font8x16.h"
+#ifdef BLOODOS_SDL
+#include <SDL.h>
+#endif
 
 extern uint32_t blood_kmain(void);
 
 /* ---- Framebuffer & Graphics ---- */
-#define MAX_BB_PIXELS (1920u * 1080u)
+#define MAX_BB_PIXELS (3840u * 2160u)
 static uint32_t g_backbuf[MAX_BB_PIXELS];
 static uint32_t g_wallbuf[MAX_BB_PIXELS];
 static bool     g_wall_ready = false;
-static uint32_t g_wall_cached_theme = 99;
 
 static uint32_t *g_fb_vram = NULL;
 static uint32_t  g_fb_w = 1024, g_fb_h = 768, g_fb_stride = 1024;
+static uint32_t  g_ui_scale = 1u;   /* physical pixels per logical pixel: 1, or 2 on HiDPI panels */
+
+static void pick_ui_scale(void) {
+    const char *e = getenv("BLOODOS_SCALE");
+    if (e && (e[0] == '1' || e[0] == '2')) g_ui_scale = (uint32_t)(e[0] - '0');
+    else g_ui_scale = (g_fb_w >= 2880u && g_fb_h >= 1600u) ? 2u : 1u;
+}
+#ifdef BLOODOS_SDL
+static uint32_t      g_sdl_vram[MAX_BB_PIXELS];
+static SDL_Window   *g_sdl_win = NULL;
+static SDL_Renderer *g_sdl_ren = NULL;
+static SDL_Texture  *g_sdl_tex = NULL;
+/* Bounding box of g_sdl_vram changes since the last flush, so cursor moves don't upload a 4K frame */
+static int g_dirty_x0 = 0, g_dirty_y0 = 0, g_dirty_x1 = 0, g_dirty_y1 = 0;
+static void sdl_mark_dirty(int x, int y, int w, int h) {
+    int x1 = x + w, y1 = y + h;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x1 > (int)g_fb_w) x1 = (int)g_fb_w;
+    if (y1 > (int)g_fb_h) y1 = (int)g_fb_h;
+    if (x >= x1 || y >= y1) return;
+    if (g_dirty_x0 >= g_dirty_x1) { g_dirty_x0 = x; g_dirty_y0 = y; g_dirty_x1 = x1; g_dirty_y1 = y1; return; }
+    if (x < g_dirty_x0) g_dirty_x0 = x;
+    if (y < g_dirty_y0) g_dirty_y0 = y;
+    if (x1 > g_dirty_x1) g_dirty_x1 = x1;
+    if (y1 > g_dirty_y1) g_dirty_y1 = y1;
+}
+static void sdl_flush_frame(void) {
+    if (!g_sdl_ren || !g_sdl_tex) return;
+    if (g_dirty_x0 < g_dirty_x1) {
+        SDL_Rect r = { g_dirty_x0, g_dirty_y0, g_dirty_x1 - g_dirty_x0, g_dirty_y1 - g_dirty_y0 };
+        SDL_UpdateTexture(g_sdl_tex, &r, g_sdl_vram + (size_t)r.y * g_fb_w + r.x, (int)(g_fb_w * 4u));
+        g_dirty_x0 = g_dirty_x1 = 0;
+    }
+    SDL_RenderClear(g_sdl_ren);
+    SDL_RenderCopy(g_sdl_ren, g_sdl_tex, NULL, NULL);
+    SDL_RenderPresent(g_sdl_ren);
+}
+static void sdl_quit_clean(void) {
+    if (g_sdl_tex) { SDL_DestroyTexture(g_sdl_tex); g_sdl_tex = NULL; }
+    if (g_sdl_ren) { SDL_DestroyRenderer(g_sdl_ren); g_sdl_ren = NULL; }
+    if (g_sdl_win) { SDL_DestroyWindow(g_sdl_win); g_sdl_win = NULL; }
+    SDL_Quit();
+    _exit(0);
+}
+#endif
 static uint32_t  g_r_shift = 16, g_g_shift = 8, g_b_shift = 0;
 static bool      g_native_rgb = true;
-static uint32_t  g_cursor_accent = 0xDC1F3A;
+static uint32_t  g_cursor_accent __attribute__((unused)) = 0xDC1F3A;
 static uint32_t  g_brightness = 100u;
 static bool      g_hw_backlight = false;
 static uint32_t  g_volume = 70u;
@@ -77,34 +126,36 @@ static bool linux_set_hw_backlight(uint32_t pct) {
     return false;
 }
 
-/* ---- Cursor ---- */
-#define CUR_W 12
-#define CUR_H 18
-static const uint16_t cursor_mask[CUR_H] = {
-    0x800, 0xC00, 0xE00, 0xF00, 0xF80, 0xFC0, 0xFE0, 0xFF0, 0xFF8,
-    0xFFC, 0xFFE, 0xFE0, 0xEF0, 0xCF0, 0x878, 0x078, 0x03C, 0x03C
-};
-static const uint16_t cursor_fill[CUR_H] = {
-    0x000, 0x400, 0x600, 0x700, 0x780, 0x7C0, 0x7E0, 0x7F0, 0x7F8,
-    0x7FC, 0x7C0, 0x6C0, 0x460, 0x060, 0x030, 0x030, 0x018, 0x000
-};
+/* ---- Cursor State ---- */
 static int32_t g_mouse_x = 512, g_mouse_y = 384;
 static int32_t g_click_x = 512, g_click_y = 384;
 static uint32_t g_mouse_buttons = 0;
 static bool g_mouse_moved = false, g_mouse_clicked = false, g_mouse_rclicked = false;
 static int32_t g_cur_drawn_x = -1, g_cur_drawn_y = -1;
 
+/* ---- Headless Screenshot QA ---- */
+static const char *g_screenshot_path = NULL;
+static uint32_t    g_screenshot_target_frames = 2u;
+static uint32_t    g_present_count = 0u;
+/* Optional input script for screenshots: space-separated "k<code>" key, "m<x>,<y>" move,
+ * "c<x>,<y>" click, "r<x>,<y>" right-click, "w" wait one loop, in logical pixels. */
+static const char *g_screenshot_script = NULL;
+static uint32_t hal_save_screenshot_to(const char *dst_path);
+
 /* ---- Input (/dev/input/event*) ---- */
 #define MAX_EV_FDS 16
 static int  g_ev_fds[MAX_EV_FDS];
+#ifndef BLOODOS_SDL
 static int  g_ev_abs_x[MAX_EV_FDS], g_ev_abs_y[MAX_EV_FDS];
 static int  g_ev_abs_minx[MAX_EV_FDS], g_ev_abs_miny[MAX_EV_FDS];
 static int  g_ev_abs_maxx[MAX_EV_FDS], g_ev_abs_maxy[MAX_EV_FDS];
-static int  g_ev_rem_x = 0, g_ev_rem_y = 0;
 static bool g_ev_is_abs[MAX_EV_FDS];
+#endif
+static int  g_ev_rem_x __attribute__((unused)) = 0, g_ev_rem_y __attribute__((unused)) = 0;
 static bool g_ev_abs_valid_x[MAX_EV_FDS], g_ev_abs_valid_y[MAX_EV_FDS];
 static int  g_ev_cnt = 0;
 static int  g_tty_fd = -1;
+#ifndef BLOODOS_SDL
 static struct termios g_orig_term;
 static bool g_have_term = false;
 
@@ -123,16 +174,16 @@ static void linux_restore_tty(void) {
         g_tty_fd = -1;
     }
 }
+#endif
 
 #define KBD_RING_SIZE 128
 static uint32_t g_kbd_ring[KBD_RING_SIZE];
 static uint32_t g_kbd_head = 0, g_kbd_tail = 0;
-static bool g_shift = false, g_ctrl = false, g_altgr = false;
+static bool g_shift __attribute__((unused)) = false, g_ctrl __attribute__((unused)) = false, g_altgr __attribute__((unused)) = false;
 static uint32_t g_keymap = 1; /* 1 = DE, 0 = US */
 
 /* ---- Static Kernel Storage (256 KB) ---- */
 static uint8_t g_scratch_mem[262144];
-static uint32_t g_saved_theme = 0;
 static uint32_t g_saved_keymap = 1;
 static uint32_t g_tz_enc = 13; /* UTC+1 */
 static uint32_t g_net_err = 0;
@@ -186,6 +237,7 @@ uint64_t hal_ticks_ms(void) {
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
 }
 void hal_delay_ms(uint32_t ms) {
+    if (g_screenshot_path != NULL) return;
     struct timespec req;
     req.tv_sec  = (time_t)(ms / 1000u);
     req.tv_nsec = (long)((ms % 1000u) * 1000000u);
@@ -307,18 +359,26 @@ void hal_play_tone(uint32_t freq_hz, uint32_t ms) {
 
 void hal_serial_write_byte(uint8_t b) { (void)b; }
 void hal_reboot(void) {
+#ifdef BLOODOS_SDL
+    sdl_quit_clean();
+#else
     linux_restore_tty();
     sync();
     execlp("reboot", "reboot", (char *)NULL);
     (void)reboot(RB_AUTOBOOT);
     exit(0);
+#endif
 }
 void hal_halt(void) {
+#ifdef BLOODOS_SDL
+    sdl_quit_clean();
+#else
     linux_restore_tty();
     sync();
     execlp("poweroff", "poweroff", (char *)NULL);
     (void)reboot(RB_POWER_OFF);
     exit(0);
+#endif
 }
 
 /* ---- RTC ---- */
@@ -340,13 +400,6 @@ static inline uint32_t pack_color(uint32_t rgb) {
     if (g_native_rgb) return rgb;
     return (((rgb >> 16) & 0xFFu) << g_r_shift) | (((rgb >> 8) & 0xFFu) << g_g_shift) | ((rgb & 0xFFu) << g_b_shift);
 }
-static inline uint32_t blend_rgb(uint32_t bg, uint32_t fg, uint32_t alpha) {
-    uint32_t inv = 255u - alpha;
-    uint32_t r = (((fg >> 16) & 0xFFu) * alpha + ((bg >> 16) & 0xFFu) * inv) >> 8;
-    uint32_t g = (((fg >> 8) & 0xFFu) * alpha + ((bg >> 8) & 0xFFu) * inv) >> 8;
-    uint32_t b = ((fg & 0xFFu) * alpha + (bg & 0xFFu) * inv) >> 8;
-    return (r << 16) | (g << 8) | b;
-}
 static inline uint32_t scale_rgb_brightness(uint32_t c, uint32_t s256) {
     uint32_t r = (((c >> 16) & 0xFFu) * s256) >> 8;
     uint32_t g = (((c >> 8) & 0xFFu) * s256) >> 8;
@@ -354,8 +407,8 @@ static inline uint32_t scale_rgb_brightness(uint32_t c, uint32_t s256) {
     return (r << 16) | (g << 8) | b;
 }
 
-uint32_t hal_fb_width(void)  { return g_fb_w; }
-uint32_t hal_fb_height(void) { return g_fb_h; }
+uint32_t hal_fb_width(void)  { return g_fb_w / g_ui_scale; }
+uint32_t hal_fb_height(void) { return g_fb_h / g_ui_scale; }
 void hal_set_cursor_accent(uint32_t col) { g_cursor_accent = col; }
 uint32_t hal_get_brightness(void) { return g_brightness; }
 void hal_set_brightness(uint32_t pct) {
@@ -365,156 +418,12 @@ void hal_set_brightness(uint32_t pct) {
     g_hw_backlight = linux_set_hw_backlight(pct);
 }
 
-void hal_put_pixel(uint32_t x, uint32_t y, uint32_t color) {
-    if (x < g_fb_w && y < g_fb_h) g_backbuf[y * g_fb_w + x] = color;
-}
-void hal_blend_pixel(uint32_t x, uint32_t y, uint32_t color, uint32_t alpha) {
-    if (x >= g_fb_w || y >= g_fb_h || alpha == 0) return;
-    if (alpha >= 255) { g_backbuf[y * g_fb_w + x] = color; return; }
-    uint32_t idx = y * g_fb_w + x;
-    g_backbuf[idx] = blend_rgb(g_backbuf[idx], color, alpha);
-}
-void hal_fill_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t color) {
-    if (w == 0 || h == 0 || x >= g_fb_w || y >= g_fb_h) return;
-    uint64_t ex = (uint64_t)x + (uint64_t)w, ey = (uint64_t)y + (uint64_t)h;
-    uint32_t max_x = (ex > g_fb_w) ? g_fb_w : (uint32_t)ex;
-    uint32_t max_y = (ey > g_fb_h) ? g_fb_h : (uint32_t)ey;
-    for (uint32_t py = y; py < max_y; py++) {
-        uint32_t *row = g_backbuf + py * g_fb_w;
-        for (uint32_t px = x; px < max_x; px++) row[px] = color;
-    }
-}
-void hal_blend_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t color, uint32_t alpha) {
-    if (w == 0 || h == 0 || x >= g_fb_w || y >= g_fb_h || alpha == 0) return;
-    if (alpha >= 255) { hal_fill_rect(x, y, w, h, color); return; }
-    uint64_t ex = (uint64_t)x + (uint64_t)w, ey = (uint64_t)y + (uint64_t)h;
-    uint32_t max_x = (ex > g_fb_w) ? g_fb_w : (uint32_t)ex;
-    uint32_t max_y = (ey > g_fb_h) ? g_fb_h : (uint32_t)ey;
-    uint32_t inv = 255u - alpha;
-    uint32_t fr = ((color >> 16) & 0xFFu) * alpha, fg = ((color >> 8) & 0xFFu) * alpha, fb = (color & 0xFFu) * alpha;
-    for (uint32_t py = y; py < max_y; py++) {
-        uint32_t *row = g_backbuf + py * g_fb_w;
-        for (uint32_t px = x; px < max_x; px++) {
-            uint32_t bg = row[px];
-            row[px] = (((fr + ((bg >> 16) & 0xFFu) * inv) >> 8) << 16) |
-                      (((fg + ((bg >> 8) & 0xFFu) * inv) >> 8) << 8) |
-                      ((fb + (bg & 0xFFu) * inv) >> 8);
-        }
-    }
-}
-void hal_draw_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t color) {
-    if (w == 0 || h == 0) return;
-    hal_fill_rect(x, y, w, 1, color); hal_fill_rect(x, y + h - 1, w, 1, color);
-    hal_fill_rect(x, y, 1, h, color); hal_fill_rect(x + w - 1, y, 1, h, color);
-}
-void hal_fill_rounded_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t r, uint32_t color) {
-    if (w == 0 || h == 0) return;
-    if (r == 0 || r * 2 >= w || r * 2 >= h) { hal_fill_rect(x, y, w, h, color); return; }
-    hal_fill_rect(x, y + r, w, h - 2 * r, color);
-    for (uint32_t dy = 0; dy < r; dy++) {
-        uint32_t dist = r - dy, inset = 0;
-        while (inset < r && (r - inset) * (r - inset) + dist * dist > r * r) inset++;
-        hal_fill_rect(x + inset, y + dy, w - 2 * inset, 1, color);
-        hal_fill_rect(x + inset, y + h - 1 - dy, w - 2 * inset, 1, color);
-    }
-}
-void hal_blend_rounded_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t r, uint32_t color, uint32_t alpha) {
-    if (w == 0 || h == 0 || alpha == 0) return;
-    if (r == 0 || r * 2 >= w || r * 2 >= h) { hal_blend_rect(x, y, w, h, color, alpha); return; }
-    hal_blend_rect(x, y + r, w, h - 2 * r, color, alpha);
-    for (uint32_t dy = 0; dy < r; dy++) {
-        uint32_t dist = r - dy, inset = 0;
-        while (inset < r && (r - inset) * (r - inset) + dist * dist > r * r) inset++;
-        hal_blend_rect(x + inset, y + dy, w - 2 * inset, 1, color, alpha);
-        hal_blend_rect(x + inset, y + h - 1 - dy, w - 2 * inset, 1, color, alpha);
-    }
-}
-void hal_draw_rounded_border(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t r, uint32_t color) {
-    if (w < 4 || h < 4) return;
-    if (r * 2 >= w || r * 2 >= h) { hal_draw_rect(x, y, w, h, color); return; }
-    hal_fill_rect(x + r, y, w - 2 * r, 2, color); hal_fill_rect(x + r, y + h - 2, w - 2 * r, 2, color);
-    hal_fill_rect(x, y + r, 2, h - 2 * r, color); hal_fill_rect(x + w - 2, y + r, 2, h - 2 * r, color);
-    for (uint32_t dy = 0; dy < r; dy++) {
-        uint32_t dist = r - dy, inset = 0;
-        while (inset < r && (r - inset) * (r - inset) + dist * dist > r * r) inset++;
-        hal_fill_rect(x + inset, y + dy, 2, 1, color); hal_fill_rect(x + w - 2 - inset, y + dy, 2, 1, color);
-        hal_fill_rect(x + inset, y + h - 1 - dy, 2, 1, color); hal_fill_rect(x + w - 2 - inset, y + h - 1 - dy, 2, 1, color);
-    }
-}
-void hal_draw_shadow(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t r) {
-    hal_blend_rounded_rect(x + 8, y + 12, w, h, r + 4, 0x000000, 42);
-    hal_blend_rounded_rect(x + 4, y + 7,  w, h, r + 2, 0x000000, 72);
-    hal_blend_rounded_rect(x + 2, y + 3,  w, h, r + 1, 0x000000, 105);
-}
-void hal_draw_wallpaper(uint32_t theme_id) {
-    if (!g_wall_ready || g_wall_cached_theme != theme_id) {
-        uint32_t br = 8, bg = 8, bb = 10, gr = 86, gg = 12, gb = 24, dot_c = 0xDC1F3A;
-        if (theme_id == 1)      { br = 18; bg = 21; bb = 28; gr = 74; gg = 30; gb = 38; dot_c = 0xE06C75; }
-        else if (theme_id == 2) { br = 12; bg = 13; bb = 24; gr = 82; gg = 22; gb = 58; dot_c = 0xF7768E; }
-        else if (theme_id == 3) { br = 10; bg = 8;  bb = 6;  gr = 82; gg = 48; gb = 8;  dot_c = 0xF59E0B; }
-        uint32_t cx1 = g_fb_w / 2, cy1 = (g_fb_h * 7) / 8, cx2 = (g_fb_w * 4) / 5, cy2 = g_fb_h / 5;
-        uint64_t max_r2 = (uint64_t)g_fb_w * (uint64_t)g_fb_w / 2 + 1;
-        uint64_t inv_scale = (255ull << 24) / max_r2;
-        for (uint32_t y = 0; y < g_fb_h; y++) {
-            uint32_t *row = g_wallbuf + y * g_fb_w;
-            int64_t dy1 = (int64_t)y - (int64_t)cy1, dy2 = (int64_t)y - (int64_t)cy2;
-            uint64_t dy1_2 = (uint64_t)(dy1 * dy1) * 2, dy2_2 = (uint64_t)(dy2 * dy2) * 3;
-            for (uint32_t x = 0; x < g_fb_w; x++) {
-                int64_t dx1 = (int64_t)x - (int64_t)cx1, dx2 = (int64_t)x - (int64_t)cx2;
-                uint64_t d1 = (uint64_t)(dx1 * dx1) + dy1_2, d2 = (uint64_t)(dx2 * dx2) + dy2_2;
-                uint32_t g1 = 0, g2 = 0;
-                if (d1 < max_r2) { uint32_t inv = (uint32_t)(((max_r2 - d1) * inv_scale) >> 24); if (inv > 255u) inv = 255u; g1 = (inv * inv) >> 8; }
-                if (d2 < max_r2) { uint32_t inv = (uint32_t)(((max_r2 - d2) * inv_scale) >> 24); if (inv > 255u) inv = 255u; g2 = (inv * inv) >> 9; }
-                uint32_t glow = g1 + g2; if (glow > 255u) glow = 255u;
-                uint32_t r = br + ((glow * gr) >> 8), g = bg + ((glow * gg) >> 8), b = bb + ((glow * gb) >> 8);
-                if (r > 255u) r = 255u; if (g > 255u) g = 255u; if (b > 255u) b = 255u;
-                row[x] = (r << 16) | (g << 8) | b;
-            }
-        }
-        for (uint32_t y = 52; y + 16 < g_fb_h; y += 28)
-            for (uint32_t x = 24; x + 24 < g_fb_w; x += 28) {
-                g_wallbuf[y * g_fb_w + x] = blend_rgb(g_wallbuf[y * g_fb_w + x], dot_c, 48);
-                g_wallbuf[y * g_fb_w + x + 1] = blend_rgb(g_wallbuf[y * g_fb_w + x + 1], dot_c, 22);
-            }
-        g_wall_cached_theme = theme_id;
-        g_wall_ready = true;
-    }
-    memcpy(g_backbuf, g_wallbuf, (size_t)g_fb_w * (size_t)g_fb_h * 4u);
-}
-void hal_restore_wallpaper_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
-    if (!g_wall_ready || w == 0 || h == 0 || x >= g_fb_w || y >= g_fb_h) return;
-    uint64_t ex = (uint64_t)x + (uint64_t)w, ey = (uint64_t)y + (uint64_t)h;
-    uint32_t max_x = (ex > g_fb_w) ? g_fb_w : (uint32_t)ex;
-    uint32_t max_y = (ey > g_fb_h) ? g_fb_h : (uint32_t)ey;
-    uint32_t bw = (max_x - x) * 4u;
-    for (uint32_t py = y; py < max_y; py++)
-        memcpy(g_backbuf + py * g_fb_w + x, g_wallbuf + py * g_fb_w + x, bw);
-}
-void hal_draw_char(uint32_t x, uint32_t y, uint32_t ch, uint32_t fg, uint32_t bg, uint32_t scale) {
-    if (scale == 0) scale = 1;
-    uint32_t idx = (ch >= 32 && ch <= 126) ? (ch - 32) : 0;
-    for (uint32_t row = 0; row < 16; row++) {
-        uint8_t bits = font8x16[idx][row];
-        for (uint32_t col = 0; col < 8; col++) {
-            uint32_t c = (bits & (0x80u >> col)) ? fg : bg;
-            if (scale == 1) hal_put_pixel(x + col, y + row, c);
-            else hal_fill_rect(x + col * scale, y + row * scale, scale, scale, c);
-        }
-    }
-}
-void hal_draw_char_trans(uint32_t x, uint32_t y, uint32_t ch, uint32_t fg, uint32_t scale) {
-    if (scale == 0) scale = 1;
-    uint32_t idx = (ch >= 32 && ch <= 126) ? (ch - 32) : 0;
-    for (uint32_t row = 0; row < 16; row++) {
-        uint8_t bits = font8x16[idx][row];
-        for (uint32_t col = 0; col < 8; col++) {
-            if (bits & (0x80u >> col)) {
-                if (scale == 1) hal_put_pixel(x + col, y + row, fg);
-                else hal_fill_rect(x + col * scale, y + row * scale, scale, scale, fg);
-            }
-        }
-    }
-}
+#define HAL_GFX_READY()  (1)
+#define HAL_GFX_USE_BB() (1)
+#define HAL_GFX_FALLBACK_PUT(x, y, col) do { (void)(x); (void)(y); (void)(col); } while (0)
+#define HAL_GFX_SCALE g_ui_scale
+#define HAL_GFX_HIDPI 1
+#include "gfx_aa.h"
 
 static void blit_row(uint32_t *dst, const uint32_t *src, uint32_t count) {
     if ((g_hw_backlight || g_brightness >= 100u) && g_native_rgb) {
@@ -535,22 +444,41 @@ static void vram_restore_rect(int32_t rx, int32_t ry, int32_t rw, int32_t rh) {
     uint32_t max_y = ((uint32_t)(ry + rh) > g_fb_h) ? g_fb_h : (uint32_t)(ry + rh);
     if ((uint32_t)rx >= max_x || (uint32_t)ry >= max_y) return;
     uint32_t count = max_x - (uint32_t)rx;
+#ifdef BLOODOS_SDL
+    sdl_mark_dirty(rx, ry, rw, rh);
+#endif
     for (uint32_t y = (uint32_t)ry; y < max_y; y++)
         blit_row(g_fb_vram + y * g_fb_stride + (uint32_t)rx, g_backbuf + y * g_fb_w + (uint32_t)rx, count);
 }
+static void vram_restore_cursor(void) {
+    int32_t k = (int32_t)g_ui_scale;
+    if (g_cur_drawn_x >= 0)
+        vram_restore_rect(g_cur_drawn_x - CUR_AA_HOT_X * k, g_cur_drawn_y - CUR_AA_HOT_Y * k, CUR_AA_W * k, CUR_AA_H * k);
+}
 static void vram_draw_cursor(int32_t cx, int32_t cy) {
     if (!g_fb_vram) return;
-    uint32_t c_fill = pack_color(0xF5F3EF), c_edge = pack_color(g_cursor_accent);
-    for (int32_t dy = 0; dy < CUR_H; dy++) {
-        int32_t py = cy + dy;
+    bool scale_br = (!g_hw_backlight && g_brightness < 100u);
+    uint32_t s256 = scale_br ? ((g_brightness * 256u) / 100u) : 256u;
+    int32_t k = (int32_t)g_ui_scale;
+    const uint8_t (*px3)[3] = GFX_PICK(&cursor_aa[0][0], &cursor_aa_2x[0][0]);
+    int32_t ox = cx - CUR_AA_HOT_X * k, oy = cy - CUR_AA_HOT_Y * k;
+    int32_t cw = CUR_AA_W * k, chh = CUR_AA_H * k;
+#ifdef BLOODOS_SDL
+    sdl_mark_dirty(ox, oy, cw, chh);
+#endif
+    for (int32_t dy = 0; dy < chh; dy++) {
+        int32_t py = oy + dy;
         if (py < 0 || (uint32_t)py >= g_fb_h) continue;
-        uint32_t *row = g_fb_vram + (uint32_t)py * g_fb_stride;
-        for (int32_t dx = 0; dx < CUR_W; dx++) {
-            int32_t px = cx + dx;
+        uint32_t *vrow = g_fb_vram + (uint32_t)py * g_fb_stride;
+        const uint32_t *brow = g_backbuf + (uint32_t)py * g_fb_w;
+        for (int32_t dx = 0; dx < cw; dx++) {
+            const uint8_t *m = px3[dy * cw + dx];
+            if ((m[0] | m[1] | m[2]) == 0u) continue;
+            int32_t px = ox + dx;
             if (px < 0 || (uint32_t)px >= g_fb_w) continue;
-            uint16_t bit = (uint16_t)(0x800u >> dx);
-            if (cursor_fill[dy] & bit) row[px] = c_fill;
-            else if (cursor_mask[dy] & bit) row[px] = c_edge;
+            uint32_t c = gfx_composite_cursor_px(brow[px], m[0], m[1], m[2]);
+            if (scale_br) c = scale_rgb_brightness(c, s256);
+            vrow[px] = pack_color(c);
         }
     }
     g_cur_drawn_x = cx; g_cur_drawn_y = cy;
@@ -568,7 +496,8 @@ static inline void put_le32(uint8_t *p, uint32_t v) {
 
 static uint8_t g_bmp_row[4096u * 3u + 4u];
 
-uint32_t hal_save_screenshot(void) {
+static uint32_t hal_save_screenshot_to(const char *dst_path) {
+    if (!dst_path || dst_path[0] == '\0') return 0u;
     if (g_fb_w == 0u || g_fb_h == 0u || (uint64_t)g_fb_w * (uint64_t)g_fb_h > MAX_BB_PIXELS)
         return 0u;
     uint32_t row_bytes = (g_fb_w * 3u + 3u) & ~3u;
@@ -578,9 +507,9 @@ uint32_t hal_save_screenshot(void) {
     uint32_t img_size  = (uint32_t)img_size64;
     uint32_t file_size = 54u + img_size;
 
-    (void)mkdir("/var/lib/bloodos", 0755);
-    const char *tmp_path = "/var/lib/bloodos/screenshot.bmp.tmp";
-    const char *dst_path = "/var/lib/bloodos/screenshot.bmp";
+    char tmp_path[512];
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", dst_path);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) return 0u;
 
     int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0) return 0u;
@@ -623,25 +552,52 @@ uint32_t hal_save_screenshot(void) {
     return 1u;
 }
 
+uint32_t hal_save_screenshot(void) {
+    (void)mkdir("/var/lib/bloodos", 0755);
+    return hal_save_screenshot_to("/var/lib/bloodos/screenshot.bmp");
+}
+
+void hal_present_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 void hal_present(void) {
     if (!g_fb_vram) return;
+    if (g_clip_on) { hal_present_rect(g_clip_rect[0], g_clip_rect[1], g_clip_rect[2], g_clip_rect[3]); return; }
     for (uint32_t y = 0; y < g_fb_h; y++) blit_row(g_fb_vram + y * g_fb_stride, g_backbuf + y * g_fb_w, g_fb_w);
     vram_draw_cursor(g_mouse_x, g_mouse_y);
+#ifdef BLOODOS_SDL
+    sdl_mark_dirty(0, 0, (int)g_fb_w, (int)g_fb_h);
+    sdl_flush_frame();
+#endif
+    if (g_screenshot_script != NULL) return;
+    if (g_screenshot_path != NULL) {
+        g_present_count++;
+        if (g_present_count >= g_screenshot_target_frames) {
+            (void)hal_save_screenshot_to(g_screenshot_path);
+            exit(0);
+        }
+    }
 }
 void hal_present_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     if (!g_fb_vram) return;
     if (g_cur_drawn_x >= 0 && (g_cur_drawn_x != g_mouse_x || g_cur_drawn_y != g_mouse_y))
-        vram_restore_rect(g_cur_drawn_x, g_cur_drawn_y, CUR_W, CUR_H);
-    vram_restore_rect((int32_t)x, (int32_t)y, (int32_t)w, (int32_t)h);
+        vram_restore_cursor();
+    int32_t k = (int32_t)g_ui_scale;
+    vram_restore_rect((int32_t)x * k, (int32_t)y * k, (int32_t)w * k, (int32_t)h * k);
     vram_draw_cursor(g_mouse_x, g_mouse_y);
+#ifdef BLOODOS_SDL
+    sdl_flush_frame();
+#endif
 }
 void hal_present_cursor(void) {
     if (!g_fb_vram) return;
-    if (g_cur_drawn_x >= 0) vram_restore_rect(g_cur_drawn_x, g_cur_drawn_y, CUR_W, CUR_H);
+    vram_restore_cursor();
     vram_draw_cursor(g_mouse_x, g_mouse_y);
+#ifdef BLOODOS_SDL
+    sdl_flush_frame();
+#endif
 }
 
 /* ---- Linux evdev Input (Keyboard DE/US + Touchpad/Mouse) ---- */
+#ifndef BLOODOS_SDL
 static const char ev_us_lo[128] = {
     0, 27, '1','2','3','4','5','6','7','8','9','0','-','=','\b',
     '\t','q','w','e','r','t','y','u','i','o','p','[',']','\n',
@@ -672,6 +628,7 @@ static const char ev_de_altgr[128] = {
     [8] = '{', [9] = '[', [10] = ']', [11] = '}', [12] = '\\',
     [16] = '@', [27] = '~', [86] = '|'
 };
+#endif
 
 static void kbd_push(uint32_t k) {
     uint32_t nxt = (g_kbd_head + 1u) & (KBD_RING_SIZE - 1u);
@@ -679,6 +636,74 @@ static void kbd_push(uint32_t k) {
 }
 
 static void poll_evdev(void) {
+#ifdef BLOODOS_SDL
+    SDL_Event e;
+    while (SDL_PollEvent(&e)) {
+        if (e.type == SDL_QUIT) {
+            sdl_quit_clean();
+        } else if (e.type == SDL_MOUSEMOTION) {
+            int32_t nx = e.motion.x;
+            int32_t ny = e.motion.y;
+            if (nx < 0) nx = 0;
+            if (nx >= (int32_t)g_fb_w) nx = (int32_t)g_fb_w - 1;
+            if (ny < 0) ny = 0;
+            if (ny >= (int32_t)g_fb_h) ny = (int32_t)g_fb_h - 1;
+            if (nx != g_mouse_x || ny != g_mouse_y) {
+                g_mouse_x = nx; g_mouse_y = ny; g_mouse_moved = true;
+            }
+        } else if (e.type == SDL_MOUSEBUTTONDOWN) {
+            int32_t nx = e.button.x, ny = e.button.y;
+            if (nx < 0) nx = 0;
+            if (nx >= (int32_t)g_fb_w) nx = (int32_t)g_fb_w - 1;
+            if (ny < 0) ny = 0;
+            if (ny >= (int32_t)g_fb_h) ny = (int32_t)g_fb_h - 1;
+            g_mouse_x = nx; g_mouse_y = ny;
+            if (e.button.button == SDL_BUTTON_LEFT) {
+                g_mouse_buttons |= 1u; g_click_x = nx; g_click_y = ny; g_mouse_clicked = true;
+            } else if (e.button.button == SDL_BUTTON_RIGHT) {
+                g_mouse_buttons |= 2u; g_click_x = nx; g_click_y = ny; g_mouse_rclicked = true;
+            }
+        } else if (e.type == SDL_MOUSEBUTTONUP) {
+            if (e.button.button == SDL_BUTTON_LEFT) g_mouse_buttons &= ~1u;
+            else if (e.button.button == SDL_BUTTON_RIGHT) g_mouse_buttons &= ~2u;
+        } else if (e.type == SDL_TEXTINPUT) {
+            if ((SDL_GetModState() & KMOD_CTRL) == 0) {
+                for (int i = 0; e.text.text[i] != '\0'; i++) {
+                    unsigned char c = (unsigned char)e.text.text[i];
+                    if (c >= 32u && c <= 126u) kbd_push((uint32_t)c);
+                }
+            }
+        } else if (e.type == SDL_KEYDOWN) {
+            SDL_Keycode sym = e.key.keysym.sym;
+            Uint16 mod = e.key.keysym.mod;
+            if (sym == SDLK_RETURN || sym == SDLK_KP_ENTER) kbd_push(10);
+            else if (sym == SDLK_BACKSPACE) kbd_push(8);
+            else if (sym == SDLK_TAB) kbd_push(9);
+            else if (sym == SDLK_ESCAPE) kbd_push(27);
+            else if (sym == SDLK_UP) kbd_push(128);
+            else if (sym == SDLK_DOWN) kbd_push(129);
+            else if (sym == SDLK_LEFT) kbd_push(130);
+            else if (sym == SDLK_RIGHT) kbd_push(131);
+            else if (sym == SDLK_PAGEUP) kbd_push(145);
+            else if (sym == SDLK_PAGEDOWN) kbd_push(146);
+            else if (sym >= SDLK_F1 && sym <= SDLK_F10) kbd_push(132u + (uint32_t)(sym - SDLK_F1));
+            else if (sym == SDLK_F12) kbd_push(151);
+            else if ((mod & KMOD_CTRL) != 0) {
+                if (sym == SDLK_s) kbd_push(142);
+                else if (sym == SDLK_l) kbd_push(143);
+                else if (sym == SDLK_c) kbd_push(144);
+                else if (sym == SDLK_v) kbd_push(147);
+                else if (sym == SDLK_f) kbd_push(148);
+                else if (sym == SDLK_d) kbd_push(149);
+                else if (sym == SDLK_r) kbd_push(150);
+                else if (sym == SDLK_z) kbd_push(152);
+                else if (sym == SDLK_y) kbd_push(153);
+                else if (sym == SDLK_t) kbd_push(154);
+                else if (sym == SDLK_w) kbd_push(155);
+            }
+        }
+    }
+#else
     struct input_event ev;
     for (int i = 0; i < g_ev_cnt; i++) {
         while (read(g_ev_fds[i], &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
@@ -735,7 +760,7 @@ static void poll_evdev(void) {
                 }
             } else if (ev.type == EV_REL) {
                 if (ev.code == REL_X) {
-                    int acc = g_ev_rem_x + ev.value * 3;
+                    int acc = g_ev_rem_x + ev.value * 3 * (int)g_ui_scale;
                     int dx = acc / 5;
                     g_ev_rem_x = acc - dx * 5;
                     if (dx != 0) {
@@ -745,7 +770,7 @@ static void poll_evdev(void) {
                         g_mouse_moved = true;
                     }
                 } else if (ev.code == REL_Y) {
-                    int acc = g_ev_rem_y + ev.value * 3;
+                    int acc = g_ev_rem_y + ev.value * 3 * (int)g_ui_scale;
                     int dy = acc / 5;
                     g_ev_rem_y = acc - dy * 5;
                     if (dy != 0) {
@@ -803,16 +828,42 @@ static void poll_evdev(void) {
             }
         }
     }
+#endif
+}
+
+static void run_screenshot_script(void) {
+    while (*g_screenshot_script == ' ') g_screenshot_script++;
+    char op = *g_screenshot_script;
+    if (op == '\0') {
+        exit(hal_save_screenshot_to(g_screenshot_path) ? 0 : 1);
+    }
+    char *end = NULL;
+    long a = strtol(++g_screenshot_script, &end, 10), b = 0;
+    if (*end == ',') b = strtol(end + 1, &end, 10);
+    g_screenshot_script = end;
+    while (*g_screenshot_script != '\0' && *g_screenshot_script != ' ') g_screenshot_script++;
+    if (op == 'k') { kbd_push((uint32_t)a); return; }
+    if (op != 'm' && op != 'c' && op != 'r') return;
+    g_mouse_x = (int32_t)a * (int32_t)g_ui_scale;
+    g_mouse_y = (int32_t)b * (int32_t)g_ui_scale;
+    g_mouse_moved = true;
+    if (op == 'm') return;
+    g_click_x = g_mouse_x; g_click_y = g_mouse_y;
+    if (op == 'c') g_mouse_clicked = true; else g_mouse_rclicked = true;
 }
 
 uint32_t hal_poll_key(void) {
     poll_evdev();
+    if (g_screenshot_path != NULL && g_screenshot_script != NULL) run_screenshot_script();
     if (g_kbd_tail == g_kbd_head) return 0;
     uint32_t k = g_kbd_ring[g_kbd_tail];
     g_kbd_tail = (g_kbd_tail + 1u) & (KBD_RING_SIZE - 1u);
     return k;
 }
 void hal_cpu_idle(void) {
+#ifdef BLOODOS_SDL
+    (void)SDL_WaitEventTimeout(NULL, 16);
+#else
     if (g_ev_cnt <= 0) { usleep(8000); return; }
     struct pollfd pfds[MAX_EV_FDS];
     for (int i = 0; i < g_ev_cnt; i++) {
@@ -821,11 +872,12 @@ void hal_cpu_idle(void) {
         pfds[i].revents = 0;
     }
     (void)poll(pfds, (nfds_t)g_ev_cnt, 16);
+#endif
 }
-uint32_t hal_mouse_x(void) { return (uint32_t)g_mouse_x; }
-uint32_t hal_mouse_y(void) { return (uint32_t)g_mouse_y; }
-uint32_t hal_click_x(void) { return (uint32_t)g_click_x; }
-uint32_t hal_click_y(void) { return (uint32_t)g_click_y; }
+uint32_t hal_mouse_x(void) { return (uint32_t)g_mouse_x / g_ui_scale; }
+uint32_t hal_mouse_y(void) { return (uint32_t)g_mouse_y / g_ui_scale; }
+uint32_t hal_click_x(void) { return (uint32_t)g_click_x / g_ui_scale; }
+uint32_t hal_click_y(void) { return (uint32_t)g_click_y / g_ui_scale; }
 uint32_t hal_mouse_buttons(void) { return g_mouse_buttons; }
 uint32_t hal_mouse_moved(void)   { bool m = g_mouse_moved; g_mouse_moved = false; return m ? 1u : 0u; }
 uint32_t hal_mouse_clicked(void) { bool c = g_mouse_clicked; g_mouse_clicked = false; return c ? 1u : 0u; }
@@ -841,7 +893,6 @@ uint32_t hal_disk_present(void) { return 2u; } /* AHCI-backed ext4 */
 uint32_t hal_disk_model_len(void) { return g_disk_model_len; }
 uint32_t hal_disk_model_byte(uint32_t idx) { return (idx < g_disk_model_len) ? (uint32_t)(uint8_t)g_disk_model[idx] : 0; }
 uint32_t hal_disk_gb(void) { return g_disk_gb; }
-uint32_t hal_disk_saved_theme(void) { return g_saved_theme; }
 uint32_t hal_disk_saved_keymap(void) { return g_saved_keymap; }
 uint32_t hal_get_tz(void) { return g_tz_enc; }
 void hal_set_tz(uint32_t enc) { if (enc <= 26u) g_tz_enc = enc; }
@@ -859,24 +910,37 @@ uint32_t hal_disk_peek_sector(uint32_t lba, uint32_t dst_off) {
 static uint8_t g_stage_meta[2048];
 static uint8_t g_stage_data[131072];
 
-uint32_t hal_disk_save(uint32_t theme_id) {
-    mkdir("/var/lib/bloodos", 0755);
-    FILE *f = fopen("/var/lib/bloodos/bloodfs.img.tmp", "wb");
+uint32_t hal_disk_save(void) {
+#ifdef BLOODOS_SDL
+    const char *dir = "build";
+    const char *tmp = "build/bloodfs_desktop.img.tmp";
+    const char *dst = "build/bloodfs_desktop.img";
+#else
+    const char *dir = "/var/lib/bloodos";
+    const char *tmp = "/var/lib/bloodos/bloodfs.img.tmp";
+    const char *dst = "/var/lib/bloodos/bloodfs.img";
+#endif
+    mkdir(dir, 0755);
+    FILE *f = fopen(tmp, "wb");
     if (!f) return 0;
-    uint8_t hdr[16] = { 'B','L','D','8', (uint8_t)(theme_id & 3u), (uint8_t)(g_keymap ? 1u : 0u),
+    uint8_t hdr[16] = { 'B','L','D','8', 0 /* was: theme */, (uint8_t)(g_keymap ? 1u : 0u),
                         (uint8_t)(g_tz_enc <= 26u ? g_tz_enc : 13u), (uint8_t)g_brightness, 0 };
     bool ok = (fwrite(hdr, 1, 16, f) == 16 &&
                fwrite(&g_scratch_mem[1024], 1, 2048, f) == 2048 &&
                fwrite(&g_scratch_mem[4096], 1, 131072, f) == 131072 &&
                fflush(f) == 0 && fsync(fileno(f)) == 0);
     if (fclose(f) != 0) ok = false;
-    if (!ok) { unlink("/var/lib/bloodos/bloodfs.img.tmp"); return 0; }
-    if (rename("/var/lib/bloodos/bloodfs.img.tmp", "/var/lib/bloodos/bloodfs.img") != 0) return 0;
+    if (!ok) { unlink(tmp); return 0; }
+    if (rename(tmp, dst) != 0) return 0;
     return 1u;
 }
 
 uint32_t hal_disk_load(void) {
+#ifdef BLOODOS_SDL
+    FILE *f = fopen("build/bloodfs_desktop.img", "rb");
+#else
     FILE *f = fopen("/var/lib/bloodos/bloodfs.img", "rb");
+#endif
     if (!f) return 0;
     uint8_t hdr[16];
     if (fread(hdr, 1, 16, f) != 16 || memcmp(hdr, "BLD8", 4) != 0) { fclose(f); return 0; }
@@ -885,7 +949,6 @@ uint32_t hal_disk_load(void) {
     fclose(f);
     memcpy(&g_scratch_mem[1024], g_stage_meta, 2048);
     memcpy(&g_scratch_mem[4096], g_stage_data, 131072);
-    g_saved_theme  = hdr[4] & 3u;
     g_saved_keymap = hdr[5] ? 1u : 0u;
     g_keymap       = g_saved_keymap;
     g_tz_enc       = (hdr[6] <= 26u) ? hdr[6] : 13u;
@@ -1742,6 +1805,7 @@ static void spawn_detached_x11_app(const char *const argv[]) {
             setenv("XDG_RUNTIME_DIR", "/tmp/bloodos-run", 1);
             setenv("MOZ_ENABLE_WAYLAND", "0", 1);
             setenv("GDK_BACKEND", "x11", 1);
+            setenv("GDK_SCALE", g_ui_scale == 2u ? "2" : "1", 1);
             setenv("GTK_THEME", "Adwaita:dark", 1);
             setenv("NO_AT_BRIDGE", "1", 1);
             int dn = open("/dev/null", O_RDWR);
@@ -1758,9 +1822,11 @@ static void spawn_detached_x11_app(const char *const argv[]) {
 
 uint32_t hal_web_embed_start(uint32_t w, uint32_t h, uint32_t url_off, uint32_t url_len) {
     if (w < 320u) w = 320u;
-    if (w > 1920u) w = 1920u;
     if (h < 200u) h = 200u;
-    if (h > 1080u) h = 1080u;
+    w *= g_ui_scale;    /* the embedded X screen matches physical pixels; GDK_SCALE enlarges the page */
+    h *= g_ui_scale;
+    if (w > 3840u) w = 3840u;
+    if (h > 2160u) h = 2160u;
 
     char url[256];
     bool valid_url = false;
@@ -1875,8 +1941,8 @@ uint32_t hal_web_embed_start(uint32_t w, uint32_t h, uint32_t url_off, uint32_t 
 
     /* Launch Firefox ESR frameless kiosk filling the exact BloodWeb viewport */
     char ws[16], hs[16];
-    snprintf(ws, sizeof(ws), "%u", w);
-    snprintf(hs, sizeof(hs), "%u", h);
+    snprintf(ws, sizeof(ws), "%u", w / g_ui_scale);
+    snprintf(hs, sizeof(hs), "%u", h / g_ui_scale);
     const char *ff[] = { "firefox-esr", "--kiosk", "--width", ws, "--height", hs, url, NULL };
     spawn_detached_x11_app(ff);
     return 1u;
@@ -1887,6 +1953,7 @@ uint32_t hal_web_embed_active(void) {
 }
 
 void hal_web_embed_blit(uint32_t dst_x, uint32_t dst_y, uint32_t dst_w, uint32_t dst_h) {
+    dst_x *= g_ui_scale; dst_y *= g_ui_scale; dst_w *= g_ui_scale; dst_h *= g_ui_scale;
     if (!g_xvfb_map || dst_x >= g_fb_w || dst_y >= g_fb_h || dst_w == 0u || dst_h == 0u) return;
     uint32_t cw = dst_w;
     if (cw > g_xvfb_w) cw = g_xvfb_w;
@@ -1909,8 +1976,8 @@ void hal_web_embed_mouse(uint32_t type, uint32_t x, uint32_t y, uint32_t btn) {
     if (g_web_in_fd < 0) return;
     struct { uint32_t type; int32_t a; int32_t b; uint32_t c; } pkt;
     pkt.type = type;
-    pkt.a = (int32_t)x;
-    pkt.b = (int32_t)y;
+    pkt.a = (int32_t)(x * g_ui_scale);
+    pkt.b = (int32_t)(y * g_ui_scale);
     pkt.c = btn;
     (void)write(g_web_in_fd, &pkt, sizeof(pkt));
 }
@@ -1923,6 +1990,71 @@ void hal_web_embed_key(uint32_t key) {
     pkt.b = 0;
     pkt.c = 0u;
     (void)write(g_web_in_fd, &pkt, sizeof(pkt));
+}
+
+uint32_t hal_launch_mail(void) {
+    const char *cands[2] = {
+        "apps/bloodmail-bin/Bloodmail/bloodmail",
+        "/usr/local/bin/bloodmail"
+    };
+    const char *bin = NULL;
+    for (int i = 0; i < 2; i++) {
+        if (access(cands[i], X_OK) == 0) { bin = cands[i]; break; }
+    }
+    if (!bin) return 0u;
+
+    pid_t p1 = fork();
+    if (p1 == 0) {
+        pid_t p2 = fork();
+        if (p2 == 0) {
+            signal(SIGINT, SIG_DFL); signal(SIGQUIT, SIG_DFL); signal(SIGTERM, SIG_DFL); signal(SIGPIPE, SIG_DFL);
+            int dn = open("/dev/null", O_RDWR);
+            if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
+            execl(bin, "bloodmail", (char *)NULL);
+            _exit(127);
+        }
+        _exit(0);
+    } else if (p1 > 0) {
+        int st = 0;
+        while (waitpid(p1, &st, 0) < 0 && errno == EINTR) {}
+        return 1u;
+    }
+    return 0u;
+}
+
+/* Bloodyfiles needs a desktop around it, so only the windowed build has it. */
+uint32_t hal_launch_files(void) {
+#ifdef BLOODOS_SDL
+    char bin[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", bin, sizeof(bin) - 64);
+    if (n <= 0) return 0u;
+    bin[n] = '\0';
+    for (int up = 0; up < 2; up++) { /* <project>/build/bloodos-desktop -> <project> */
+        char *cut = strrchr(bin, '/');
+        if (!cut) return 0u;
+        *cut = '\0';
+    }
+    strcat(bin, "/apps/bloodyfiles/build/bloodyfiles");
+    if (access(bin, X_OK) != 0) return 0u;
+    pid_t p1 = fork();
+    if (p1 == 0) {
+        if (fork() == 0) {
+            setsid();
+            signal(SIGINT, SIG_DFL); signal(SIGQUIT, SIG_DFL); signal(SIGTERM, SIG_DFL); signal(SIGPIPE, SIG_DFL);
+            int dn = open("/dev/null", O_RDWR);
+            if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
+            execl(bin, "bloodyfiles", (char *)NULL);
+            _exit(127);
+        }
+        _exit(0);
+    }
+    if (p1 < 0) return 0u;
+    int st = 0;
+    while (waitpid(p1, &st, 0) < 0 && errno == EINTR) {}
+    return 1u;
+#else
+    return 0u;
+#endif
 }
 
 uint32_t hal_wifi_ssid_count(void) { return g_wifi_ap_count; }
@@ -2121,6 +2253,7 @@ static void linux_sysinfo_init(void) {
     }
 }
 
+#ifndef BLOODOS_SDL
 static void linux_evdev_init(void) {
     for (int i = 0; i < 20 && g_ev_cnt < MAX_EV_FDS; i++) {
         char path[64];
@@ -2143,8 +2276,70 @@ static void linux_evdev_init(void) {
         g_ev_fds[g_ev_cnt++] = fd;
     }
 }
+#endif
 
 int main(void) {
+    g_screenshot_path = getenv("BLOODOS_SCREENSHOT");
+    if (g_screenshot_path && g_screenshot_path[0] == '\0') g_screenshot_path = NULL;
+    if (g_screenshot_path) g_screenshot_script = getenv("BLOODOS_SCREENSHOT_SCRIPT");
+    const char *sf = getenv("BLOODOS_SCREENSHOT_FRAMES");
+    if (sf && sf[0] != '\0') {
+        long v = strtol(sf, NULL, 10);
+        if (v >= 1 && v <= 1000) g_screenshot_target_frames = (uint32_t)v;
+    }
+#ifdef BLOODOS_SDL
+    signal(SIGPIPE, SIG_IGN);
+    /* Native Wayland gives us real device pixels on scaled HiDPI outputs */
+    if (getenv("WAYLAND_DISPLAY") && !getenv("SDL_VIDEODRIVER")) SDL_SetHint(SDL_HINT_VIDEODRIVER, "wayland,x11");
+    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+        fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+        return 1;
+    }
+    Uint32 win_flags = SDL_WINDOW_SHOWN | SDL_WINDOW_ALLOW_HIGHDPI | (g_screenshot_path ? 0u : SDL_WINDOW_FULLSCREEN_DESKTOP);
+    g_sdl_win = SDL_CreateWindow("BloodOS v2.5.0 — Native Desktop",
+        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1920, 1080, win_flags);
+    if (!g_sdl_win) { fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError()); return 1; }
+    g_sdl_ren = SDL_CreateRenderer(g_sdl_win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    if (!g_sdl_ren) g_sdl_ren = SDL_CreateRenderer(g_sdl_win, -1, 0);
+    if (!g_sdl_ren) { fprintf(stderr, "SDL_CreateRenderer failed: %s\n", SDL_GetError()); return 1; }
+
+    /* Render at the panel's native resolution, never upscaled */
+    int pw = 1920, ph = 1080;
+    const char *res = getenv("BLOODOS_RES");
+    if (!res || sscanf(res, "%dx%d", &pw, &ph) != 2) {
+        for (int i = 0; i < 10 && !g_screenshot_path; i++) {    /* let the compositor settle fullscreen */
+            SDL_RenderClear(g_sdl_ren);
+            SDL_RenderPresent(g_sdl_ren);
+            SDL_PumpEvents();
+            SDL_Delay(15);
+        }
+        if (SDL_GetRendererOutputSize(g_sdl_ren, &pw, &ph) != 0) { pw = 1920; ph = 1080; }
+    }
+    if (pw < 800 || ph < 600) { pw = 1920; ph = 1080; }
+    while ((uint64_t)pw * (uint64_t)ph > MAX_BB_PIXELS || pw > (int)GFX_MAX_W) { pw /= 2; ph /= 2; }
+    g_fb_w = g_fb_stride = (uint32_t)pw;
+    g_fb_h = (uint32_t)ph;
+    pick_ui_scale();
+    g_r_shift = 16; g_g_shift = 8; g_b_shift = 0;
+    g_native_rgb = true;
+    g_mouse_x = (int32_t)(g_fb_w / 2);
+    g_mouse_y = (int32_t)(g_fb_h / 2);
+    g_fb_vram = g_sdl_vram;
+
+    SDL_RenderSetLogicalSize(g_sdl_ren, (int)g_fb_w, (int)g_fb_h);
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");   /* only matters if the window is later resized */
+    g_sdl_tex = SDL_CreateTexture(g_sdl_ren, SDL_PIXELFORMAT_ARGB8888,
+        SDL_TEXTUREACCESS_STREAMING, (int)g_fb_w, (int)g_fb_h);
+    if (!g_sdl_tex) { fprintf(stderr, "SDL_CreateTexture failed: %s\n", SDL_GetError()); return 1; }
+    SDL_SetTextureBlendMode(g_sdl_tex, SDL_BLENDMODE_NONE);
+    SDL_ShowCursor(SDL_DISABLE);
+    SDL_StartTextInput();
+
+    g_hw_backlight = false;
+    linux_sysinfo_init();
+    (void)blood_kmain();
+    return 0;
+#else
     signal(SIGINT,  SIG_IGN);
     signal(SIGQUIT, SIG_IGN);
     signal(SIGTSTP, SIG_IGN);
@@ -2161,12 +2356,13 @@ int main(void) {
     size_t fb_size = (size_t)finfo.line_length * (size_t)vinfo.yres;
     if (vinfo.bits_per_pixel != 32 || vinfo.xres == 0 || vinfo.yres == 0 ||
         finfo.line_length < vinfo.xres * 4u || (finfo.line_length & 3u) != 0 ||
-        fb_size > (size_t)finfo.smem_len || (uint64_t)vinfo.xres * vinfo.yres > MAX_BB_PIXELS) {
+        fb_size > (size_t)finfo.smem_len || vinfo.xres > GFX_MAX_W || (uint64_t)vinfo.xres * vinfo.yres > MAX_BB_PIXELS) {
         fprintf(stderr, "Unsupported fb: %ux%u %ubpp\n", vinfo.xres, vinfo.yres, vinfo.bits_per_pixel);
         close(fbfd); return 1;
     }
     g_fb_w = vinfo.xres;
     g_fb_h = vinfo.yres;
+    pick_ui_scale();
     g_fb_stride = finfo.line_length / 4u;
     g_r_shift = vinfo.red.offset;
     g_g_shift = vinfo.green.offset;
@@ -2198,4 +2394,5 @@ int main(void) {
     linux_evdev_init();
     (void)blood_kmain();
     return 0;
+#endif
 }

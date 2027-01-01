@@ -2,7 +2,6 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include "../limine/limine.h"
-#include "font8x16.h"
 
 /* ---- Limine Protocol v3 Requests ---- */
 
@@ -437,207 +436,27 @@ static __attribute__((aligned(32))) uint32_t g_backbuf[MAX_BB_PIXELS];
 static __attribute__((aligned(32))) uint32_t g_wallbuf[MAX_BB_PIXELS];
 static bool g_use_bb = false;
 static bool g_wall_ready = false;
-static uint32_t g_wall_cached_theme = 0xFFFFFFFFu;
 
 static struct limine_framebuffer *g_fb = NULL;
 static uint32_t g_fb_w = 0, g_fb_h = 0, g_fb_stride = 0;
 static uint8_t g_r_shift = 16, g_g_shift = 8, g_b_shift = 0;
 static bool g_native_rgb = true;
-static uint32_t g_cursor_accent = 0xDC1F3A;
+static uint32_t g_cursor_accent __attribute__((unused)) = 0xDC1F3A;
 
 static inline uint32_t pack_color(uint32_t rgb) {
     if (g_native_rgb) return rgb;
     return (((rgb >> 16) & 0xFFu) << g_r_shift) | (((rgb >> 8) & 0xFFu) << g_g_shift) | ((rgb & 0xFFu) << g_b_shift);
 }
 
-static inline uint32_t blend_rgb(uint32_t bg, uint32_t fg, uint32_t alpha) {
-    uint32_t inv = 255u - alpha;
-    uint32_t r = (((fg >> 16) & 0xFFu) * alpha + ((bg >> 16) & 0xFFu) * inv) >> 8;
-    uint32_t g = (((fg >> 8) & 0xFFu) * alpha + ((bg >> 8) & 0xFFu) * inv) >> 8;
-    uint32_t b = ((fg & 0xFFu) * alpha + (bg & 0xFFu) * inv) >> 8;
-    return (r << 16) | (g << 8) | b;
-}
-
 uint32_t hal_fb_width(void)  { return g_fb_w; }
 uint32_t hal_fb_height(void) { return g_fb_h; }
 void hal_set_cursor_accent(uint32_t col) { g_cursor_accent = col; }
 
-void hal_put_pixel(uint32_t x, uint32_t y, uint32_t color) {
-    if (!g_fb || x >= g_fb_w || y >= g_fb_h) return;
-    if (g_use_bb) g_backbuf[y * g_fb_w + x] = color;
-    else ((uint32_t *)g_fb->address)[y * g_fb_stride + x] = pack_color(color);
-}
-
-void hal_blend_pixel(uint32_t x, uint32_t y, uint32_t color, uint32_t alpha) {
-    if (!g_fb || x >= g_fb_w || y >= g_fb_h || alpha == 0) return;
-    if (alpha >= 255) { hal_put_pixel(x, y, color); return; }
-    if (g_use_bb) { uint32_t idx = y * g_fb_w + x; g_backbuf[idx] = blend_rgb(g_backbuf[idx], color, alpha); }
-    else if (alpha >= 128) { ((uint32_t *)g_fb->address)[y * g_fb_stride + x] = pack_color(color); }
-}
-
-void hal_fill_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t color) {
-    if (!g_fb || w == 0 || h == 0 || x >= g_fb_w || y >= g_fb_h) return;
-    uint64_t ex = (uint64_t)x + (uint64_t)w, ey = (uint64_t)y + (uint64_t)h;
-    uint32_t max_x = (ex > g_fb_w) ? g_fb_w : (uint32_t)ex;
-    uint32_t max_y = (ey > g_fb_h) ? g_fb_h : (uint32_t)ey;
-    if (g_use_bb) {
-        for (uint32_t py = y; py < max_y; py++) {
-            uint32_t *row = g_backbuf + py * g_fb_w;
-            for (uint32_t px = x; px < max_x; px++) row[px] = color;
-        }
-    } else {
-        uint32_t raw = pack_color(color), *fb_ptr = (uint32_t *)g_fb->address;
-        for (uint32_t py = y; py < max_y; py++) {
-            uint32_t *row = fb_ptr + py * g_fb_stride;
-            for (uint32_t px = x; px < max_x; px++) row[px] = raw;
-        }
-    }
-}
-
-void hal_blend_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t color, uint32_t alpha) {
-    if (!g_fb || w == 0 || h == 0 || x >= g_fb_w || y >= g_fb_h || alpha == 0) return;
-    if (!g_use_bb) { if (alpha >= 128) hal_fill_rect(x, y, w, h, color); return; }
-    if (alpha >= 255) { hal_fill_rect(x, y, w, h, color); return; }
-    uint64_t ex = (uint64_t)x + (uint64_t)w, ey = (uint64_t)y + (uint64_t)h;
-    uint32_t max_x = (ex > g_fb_w) ? g_fb_w : (uint32_t)ex;
-    uint32_t max_y = (ey > g_fb_h) ? g_fb_h : (uint32_t)ey;
-    uint32_t inv = 255u - alpha;
-    uint32_t fr = ((color >> 16) & 0xFFu) * alpha, fg = ((color >> 8) & 0xFFu) * alpha, fb = (color & 0xFFu) * alpha;
-    for (uint32_t py = y; py < max_y; py++) {
-        uint32_t *row = g_backbuf + py * g_fb_w;
-        for (uint32_t px = x; px < max_x; px++) {
-            uint32_t bg = row[px];
-            row[px] = (((fr + ((bg >> 16) & 0xFFu) * inv) >> 8) << 16) |
-                      (((fg + ((bg >> 8) & 0xFFu) * inv) >> 8) << 8) |
-                      ((fb + (bg & 0xFFu) * inv) >> 8);
-        }
-    }
-}
-
-void hal_draw_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t color) {
-    if (w == 0 || h == 0) return;
-    hal_fill_rect(x, y, w, 1, color); hal_fill_rect(x, y + h - 1, w, 1, color);
-    hal_fill_rect(x, y, 1, h, color); hal_fill_rect(x + w - 1, y, 1, h, color);
-}
-
-void hal_fill_rounded_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t r, uint32_t color) {
-    if (!g_fb || w == 0 || h == 0) return;
-    if (r == 0 || r * 2 >= w || r * 2 >= h) { hal_fill_rect(x, y, w, h, color); return; }
-    hal_fill_rect(x, y + r, w, h - 2 * r, color);
-    for (uint32_t dy = 0; dy < r; dy++) {
-        uint32_t dist = r - dy, inset = 0;
-        while (inset < r && (r - inset) * (r - inset) + dist * dist > r * r) inset++;
-        if (w > 2 * inset) { hal_fill_rect(x + inset, y + dy, w - 2 * inset, 1, color); hal_fill_rect(x + inset, y + h - 1 - dy, w - 2 * inset, 1, color); }
-    }
-}
-
-void hal_blend_rounded_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t r, uint32_t color, uint32_t alpha) {
-    if (!g_fb || w == 0 || h == 0 || alpha == 0) return;
-    if (!g_use_bb) { if (alpha >= 128) hal_fill_rounded_rect(x, y, w, h, r, color); return; }
-    if (alpha >= 255) { hal_fill_rounded_rect(x, y, w, h, r, color); return; }
-    if (r == 0 || r * 2 >= w || r * 2 >= h) { hal_blend_rect(x, y, w, h, color, alpha); return; }
-    hal_blend_rect(x, y + r, w, h - 2 * r, color, alpha);
-    for (uint32_t dy = 0; dy < r; dy++) {
-        uint32_t dist = r - dy, inset = 0;
-        while (inset < r && (r - inset) * (r - inset) + dist * dist > r * r) inset++;
-        if (w > 2 * inset) { hal_blend_rect(x + inset, y + dy, w - 2 * inset, 1, color, alpha); hal_blend_rect(x + inset, y + h - 1 - dy, w - 2 * inset, 1, color, alpha); }
-    }
-}
-
-void hal_draw_rounded_border(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t r, uint32_t color) {
-    if (!g_fb || w < 4 || h < 4) return;
-    if (r * 2 >= w || r * 2 >= h) { hal_draw_rect(x, y, w, h, color); return; }
-    hal_fill_rect(x + r, y, w - 2 * r, 2, color); hal_fill_rect(x + r, y + h - 2, w - 2 * r, 2, color);
-    hal_fill_rect(x, y + r, 2, h - 2 * r, color); hal_fill_rect(x + w - 2, y + r, 2, h - 2 * r, color);
-    for (uint32_t dy = 0; dy < r; dy++) {
-        uint32_t dist = r - dy, inset = 0;
-        while (inset < r && (r - inset) * (r - inset) + dist * dist > r * r) inset++;
-        hal_fill_rect(x + inset, y + dy, 2, 1, color); hal_fill_rect(x + w - 2 - inset, y + dy, 2, 1, color);
-        hal_fill_rect(x + inset, y + h - 1 - dy, 2, 1, color); hal_fill_rect(x + w - 2 - inset, y + h - 1 - dy, 2, 1, color);
-    }
-}
-
-void hal_draw_shadow(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t r) {
-    if (!g_fb || !g_use_bb) return;
-    hal_blend_rounded_rect(x + 8, y + 12, w, h, r + 4, 0x000000, 42);
-    hal_blend_rounded_rect(x + 4, y + 7,  w, h, r + 2, 0x000000, 72);
-    hal_blend_rounded_rect(x + 2, y + 3,  w, h, r + 1, 0x000000, 105);
-}
-
-void hal_draw_wallpaper(uint32_t theme_id) {
-    if (!g_fb) return;
-    if (!g_use_bb) { hal_fill_rect(0, 0, g_fb_w, g_fb_h, 0x0A0A0C); return; }
-    if (!g_wall_ready || g_wall_cached_theme != theme_id) {
-        uint32_t br = 8,  bg = 8,  bb = 10, gr = 86, gg = 12, gb = 24, dot_c = 0xDC1F3A;
-        if (theme_id == 1)      { br = 18; bg = 21; bb = 28; gr = 74; gg = 30; gb = 38; dot_c = 0xE06C75; }
-        else if (theme_id == 2) { br = 12; bg = 13; bb = 24; gr = 82; gg = 22; gb = 58; dot_c = 0xF7768E; }
-        else if (theme_id == 3) { br = 10; bg = 8;  bb = 6;  gr = 82; gg = 48; gb = 8;  dot_c = 0xF59E0B; }
-        uint32_t cx1 = g_fb_w / 2, cy1 = (g_fb_h * 7) / 8, cx2 = (g_fb_w * 4) / 5, cy2 = g_fb_h / 5;
-        uint64_t max_r2 = (uint64_t)g_fb_w * (uint64_t)g_fb_w / 2 + 1;
-        uint64_t inv_scale = (255ull << 24) / max_r2;
-        for (uint32_t y = 0; y < g_fb_h; y++) {
-            uint32_t *row = g_wallbuf + y * g_fb_w;
-            int64_t dy1 = (int64_t)y - (int64_t)cy1, dy2 = (int64_t)y - (int64_t)cy2;
-            uint64_t dy1_2 = (uint64_t)(dy1 * dy1) * 2, dy2_2 = (uint64_t)(dy2 * dy2) * 3;
-            for (uint32_t x = 0; x < g_fb_w; x++) {
-                int64_t dx1 = (int64_t)x - (int64_t)cx1, dx2 = (int64_t)x - (int64_t)cx2;
-                uint64_t d1 = (uint64_t)(dx1 * dx1) + dy1_2, d2 = (uint64_t)(dx2 * dx2) + dy2_2;
-                uint32_t g1 = 0, g2 = 0;
-                if (d1 < max_r2) { uint32_t inv = (uint32_t)(((max_r2 - d1) * inv_scale) >> 24); if (inv > 255u) inv = 255u; g1 = (inv * inv) >> 8; }
-                if (d2 < max_r2) { uint32_t inv = (uint32_t)(((max_r2 - d2) * inv_scale) >> 24); if (inv > 255u) inv = 255u; g2 = (inv * inv) >> 9; }
-                uint32_t glow = g1 + g2; if (glow > 255u) glow = 255u;
-                uint32_t r = br + ((glow * gr) >> 8), g = bg + ((glow * gg) >> 8), b = bb + ((glow * gb) >> 8);
-                if (r > 255u) r = 255u; if (g > 255u) g = 255u; if (b > 255u) b = 255u;
-                row[x] = (r << 16) | (g << 8) | b;
-            }
-        }
-        for (uint32_t y = 52; y + 16 < g_fb_h; y += 28)
-            for (uint32_t x = 24; x + 24 < g_fb_w; x += 28) {
-                g_wallbuf[y * g_fb_w + x] = blend_rgb(g_wallbuf[y * g_fb_w + x], dot_c, 48);
-                g_wallbuf[y * g_fb_w + x + 1] = blend_rgb(g_wallbuf[y * g_fb_w + x + 1], dot_c, 22);
-            }
-        g_wall_cached_theme = theme_id;
-        g_wall_ready = true;
-    }
-    memcpy(g_backbuf, g_wallbuf, (size_t)g_fb_w * (size_t)g_fb_h * 4);
-}
-
-void hal_restore_wallpaper_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
-    if (!g_fb || !g_use_bb || !g_wall_ready || w == 0 || h == 0 || x >= g_fb_w || y >= g_fb_h) return;
-    uint64_t ex = (uint64_t)x + (uint64_t)w, ey = (uint64_t)y + (uint64_t)h;
-    uint32_t max_x = (ex > g_fb_w) ? g_fb_w : (uint32_t)ex, max_y = (ey > g_fb_h) ? g_fb_h : (uint32_t)ey;
-    uint32_t count = max_x - x;
-    for (uint32_t py = y; py < max_y; py++) memcpy(g_backbuf + py * g_fb_w + x, g_wallbuf + py * g_fb_w + x, (size_t)count * 4);
-}
-
-void hal_draw_char(uint32_t x, uint32_t y, uint32_t ch, uint32_t fg, uint32_t bg, uint32_t scale) {
-    if (!g_fb || scale == 0) return;
-    if (ch < 32 || ch > 126) ch = '?';
-    const uint8_t *glyph = font8x16[ch - 32];
-    for (uint32_t row = 0; row < 16; row++) {
-        uint8_t bits = glyph[row];
-        for (uint32_t col = 0; col < 8; col++) {
-            uint32_t c = (bits & (0x80u >> col)) ? fg : bg;
-            if (scale == 1) hal_put_pixel(x + col, y + row, c);
-            else hal_fill_rect(x + col * scale, y + row * scale, scale, scale, c);
-        }
-    }
-}
-
-void hal_draw_char_trans(uint32_t x, uint32_t y, uint32_t ch, uint32_t fg, uint32_t scale) {
-    if (!g_fb || scale == 0) return;
-    if (ch < 32 || ch > 126) ch = '?';
-    const uint8_t *glyph = font8x16[ch - 32];
-    for (uint32_t row = 0; row < 16; row++) {
-        uint8_t bits = glyph[row];
-        for (uint32_t col = 0; col < 8; col++) {
-            if (bits & (0x80u >> col)) {
-                if (scale == 1) hal_put_pixel(x + col, y + row, fg);
-                else hal_fill_rect(x + col * scale, y + row * scale, scale, scale, fg);
-            }
-        }
-    }
-}
+#define HAL_GFX_READY()  (g_fb != NULL)
+#define HAL_GFX_USE_BB() (g_use_bb)
+#define HAL_GFX_FALLBACK_PUT(x, y, col) \
+    do { ((uint32_t *)g_fb->address)[(y) * g_fb_stride + (x)] = pack_color(col); } while (0)
+#include "gfx_aa.h"
 
 /* ---- Interrupt-Driven PS/2 Keyboard (DE/US) + PS/2 Mouse + 64-bit VRAM Presenter ---- */
 
@@ -663,38 +482,8 @@ static volatile bool g_mouse_rclicked_latch = false;
 static volatile int32_t g_click_x = 320;
 static volatile int32_t g_click_y = 240;
 
-#define CUR_W 12
-#define CUR_H 18
 static int32_t g_cur_drawn_x = -100;
 static int32_t g_cur_drawn_y = -100;
-
-static const uint16_t cursor_mask[CUR_H] = {
-    0x800, 0xC00, 0xE00, 0xF00, 0xF80, 0xFC0, 0xFE0, 0xFF0,
-    0xFF8, 0xFFC, 0xFFE, 0xFE0, 0xEF0, 0xC70, 0x838, 0x038, 0x018, 0x000
-};
-static const uint16_t cursor_fill[CUR_H] = {
-    0x000, 0x400, 0x600, 0x700, 0x780, 0x7C0, 0x7E0, 0x7F0,
-    0x7F8, 0x7FC, 0x7C0, 0x6C0, 0x460, 0x060, 0x030, 0x030, 0x000, 0x000
-};
-
-static void vram_draw_cursor_at(int32_t cx, int32_t cy) {
-    if (!g_fb) return;
-    uint32_t *fb_ptr = (uint32_t *)g_fb->address;
-    uint32_t c_fill = pack_color(0xF5F3EF), c_edge = pack_color(g_cursor_accent);
-    for (int32_t dy = 0; dy < CUR_H; dy++) {
-        int32_t py = cy + dy;
-        if (py < 0 || (uint32_t)py >= g_fb_h) continue;
-        uint32_t *row = fb_ptr + (uint32_t)py * g_fb_stride;
-        for (int32_t dx = 0; dx < CUR_W; dx++) {
-            int32_t px = cx + dx;
-            if (px < 0 || (uint32_t)px >= g_fb_w) continue;
-            uint16_t bit = (uint16_t)(0x800u >> dx);
-            if (cursor_fill[dy] & bit) row[px] = c_fill;
-            else if (cursor_mask[dy] & bit) row[px] = c_edge;
-        }
-    }
-    g_cur_drawn_x = cx; g_cur_drawn_y = cy;
-}
 
 static uint32_t g_brightness = 100u; /* 20..100% software display brightness */
 
@@ -710,6 +499,34 @@ static inline uint32_t scale_rgb_brightness(uint32_t c, uint32_t s256) {
     uint32_t g = (((c >> 8) & 0xFFu) * s256) >> 8;
     uint32_t b = ((c & 0xFFu) * s256) >> 8;
     return (r << 16) | (g << 8) | b;
+}
+
+static void vram_draw_cursor_at(int32_t cx, int32_t cy) {
+    if (!g_fb) return;
+    uint32_t *fb_ptr = (uint32_t *)g_fb->address;
+    bool scale_br = (g_brightness < 100u);
+    uint32_t s256 = scale_br ? ((g_brightness * 256u) / 100u) : 256u;
+    int32_t ox = cx - CUR_AA_HOT_X;
+    int32_t oy = cy - CUR_AA_HOT_Y;
+    for (int32_t dy = 0; dy < CUR_AA_H; dy++) {
+        int32_t py = oy + dy;
+        if (py < 0 || (uint32_t)py >= g_fb_h) continue;
+        uint32_t *vrow = fb_ptr + (uint32_t)py * g_fb_stride;
+        const uint32_t *brow = g_use_bb ? (g_backbuf + (uint32_t)py * g_fb_w) : NULL;
+        for (int32_t dx = 0; dx < CUR_AA_W; dx++) {
+            uint8_t fa = cursor_aa[dy][dx][0];
+            uint8_t oa = cursor_aa[dy][dx][1];
+            uint8_t sa = cursor_aa[dy][dx][2];
+            if ((fa | oa | sa) == 0u) continue;
+            int32_t px = ox + dx;
+            if (px < 0 || (uint32_t)px >= g_fb_w) continue;
+            uint32_t bg = brow ? brow[px] : 0x0B0B11u;
+            uint32_t c = gfx_composite_cursor_px(bg, fa, oa, sa);
+            if (scale_br) c = scale_rgb_brightness(c, s256);
+            vrow[px] = pack_color(c);
+        }
+    }
+    g_cur_drawn_x = cx; g_cur_drawn_y = cy;
 }
 
 static inline void blit_row_u32(uint32_t *dst, const uint32_t *src, uint32_t count) {
@@ -761,8 +578,10 @@ static inline void read_mouse_xy(int32_t *ox, int32_t *oy) {
     if (flags & 0x200u) __asm__ volatile ("sti");
 }
 
+void hal_present_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 void hal_present(void) {
     if (!g_fb) return;
+    if (g_clip_on) { hal_present_rect(g_clip_rect[0], g_clip_rect[1], g_clip_rect[2], g_clip_rect[3]); return; }
     int32_t mx, my;
     read_mouse_xy(&mx, &my);
     if (g_use_bb) {
@@ -778,7 +597,7 @@ void hal_present_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     read_mouse_xy(&mx, &my);
     if (g_use_bb) {
         if (g_cur_drawn_x >= 0 && (g_cur_drawn_x != mx || g_cur_drawn_y != my)) {
-            vram_restore_rect_from_bb(g_cur_drawn_x, g_cur_drawn_y, CUR_W, CUR_H);
+            vram_restore_rect_from_bb(g_cur_drawn_x - CUR_AA_HOT_X, g_cur_drawn_y - CUR_AA_HOT_Y, CUR_AA_W, CUR_AA_H);
         }
         vram_restore_rect_from_bb((int32_t)x, (int32_t)y, (int32_t)w, (int32_t)h);
     }
@@ -790,7 +609,7 @@ void hal_present_cursor(void) {
     int32_t mx, my;
     read_mouse_xy(&mx, &my);
     if (g_use_bb && g_cur_drawn_x >= 0) {
-        vram_restore_rect_from_bb(g_cur_drawn_x, g_cur_drawn_y, CUR_W, CUR_H);
+        vram_restore_rect_from_bb(g_cur_drawn_x - CUR_AA_HOT_X, g_cur_drawn_y - CUR_AA_HOT_Y, CUR_AA_W, CUR_AA_H);
     }
     vram_draw_cursor_at(mx, my);
 }
@@ -991,7 +810,6 @@ static uint32_t g_disk_gb = 0;
 static uint64_t g_hhdm_offset = 0;
 static uint64_t g_kern_virt = 0;
 static uint64_t g_kern_phys = 0;
-static uint32_t g_saved_theme = 0;
 static uint32_t g_saved_keymap = 1;
 static uint32_t g_tz_enc = 13; /* encoded UTC offset = tz + 12 (13 => UTC+1 CET, range 0..26 => -12..+14) */
 
@@ -1537,12 +1355,11 @@ uint32_t hal_battery_charging(void) { return 0; }
 uint32_t hal_disk_model_len(void) { return g_disk_model_len; }
 uint32_t hal_disk_model_byte(uint32_t idx) { return (idx < g_disk_model_len) ? (uint32_t)(uint8_t)g_disk_model[idx] : 0; }
 uint32_t hal_disk_gb(void) { return g_disk_gb; }
-uint32_t hal_disk_saved_theme(void)  { return g_saved_theme; }
 uint32_t hal_disk_saved_keymap(void) { return g_saved_keymap; }
 uint32_t hal_get_tz(void) { return g_tz_enc; }
 void     hal_set_tz(uint32_t enc) { if (enc <= 26u) g_tz_enc = enc; }
 
-uint32_t hal_disk_save(uint32_t theme_id) {
+uint32_t hal_disk_save(void) {
     if (g_disk_mode == 0) return 0;
     /* BloodFS v2: 4 sectors meta (2 KB) + 256 sectors data (128 KB) */
     for (uint32_t s = 0; s < 4; s++) {
@@ -1553,7 +1370,7 @@ uint32_t hal_disk_save(uint32_t theme_id) {
     }
     uint8_t hdr[512];
     memset(hdr, 0, sizeof(hdr));
-    uint8_t tid = (uint8_t)(theme_id & 3u);
+    uint8_t tid = 0;   /* was: theme; the byte stays in the format */
     uint8_t km  = (uint8_t)(g_keymap ? 1u : 0u);
     uint8_t tz  = (uint8_t)(g_tz_enc <= 26u ? g_tz_enc : 13u);
     uint8_t br  = (uint8_t)(g_brightness >= 20u && g_brightness <= 100u ? g_brightness : 100u);
@@ -1592,7 +1409,6 @@ uint32_t hal_disk_load(void) {
         if (bloodfs_checksum_v8(g_stage_meta, g_stage_data, tid, km, tz, br) != saved_csum) return 0;
         memcpy(&g_scratch_mem[1024], g_stage_meta, 2048);
         memcpy(&g_scratch_mem[4096], g_stage_data, 131072);
-        g_saved_theme  = tid;
         g_saved_keymap = km;
         g_keymap       = km;
         g_tz_enc       = tz;
@@ -1620,7 +1436,6 @@ uint32_t hal_disk_load(void) {
         for (uint32_t id = 0; id < 16; id++) {
             memcpy(&g_scratch_mem[4096 + id * 4096], &g_stage_data[id * 2048], 2048);
         }
-        g_saved_theme  = tid;
         g_saved_keymap = km;
         g_keymap       = km;
         g_tz_enc       = tz;
@@ -1891,6 +1706,8 @@ void hal_web_embed_mouse(uint32_t type, uint32_t x, uint32_t y, uint32_t btn) {
     (void)type; (void)x; (void)y; (void)btn;
 }
 void hal_web_embed_key(uint32_t key) { (void)key; }
+uint32_t hal_launch_mail(void) { return 0u; }
+uint32_t hal_launch_files(void) { return 0u; }
 
 void _start(void) {
     serial_init();

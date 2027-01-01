@@ -4,3 +4,6 @@ kernel/.blood/
 *.o
 *.iso
 *.elf
+
+apps/*
+!apps/bloodyfiles/
